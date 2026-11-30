@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -705,6 +706,49 @@ class DetectSampleTest(unittest.TestCase):
         for b in boxes:
             self.assertIn(b["kind"], ("bubble", "narration", "free"))
             self.assertGreaterEqual(len(b["polygon"]), 3)
+
+
+class DetectPanelStaticTest(unittest.TestCase):
+    """面板 HTML 的静态一致性：8 个检测参数都得有滑块，且量程和数字框对齐。
+
+    这类错配不会报错，只会表现为「拖到头数字还是原来那个」，很难在界面上看出来。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.html = (ROOT / "manga_trans" / "web" / "static" / "index.html").read_text(
+            encoding="utf-8")
+
+    def _attrs(self, tag: str) -> dict:
+        return dict(re.findall(r'(\w+)="([^"]*)"', tag))
+
+    def _number_inputs(self) -> dict:
+        out = {}
+        for tag in re.findall(r"<input\b[^>]*>", self.html):
+            a = self._attrs(tag)
+            if a.get("type") == "number" and a.get("id", "").startswith("d"):
+                out[a["id"]] = a
+        return out
+
+    def test_every_number_field_has_slider(self):
+        nums = self._number_inputs()
+        self.assertEqual(len(nums), 8, f"检测参数应为 8 个，实际 {sorted(nums)}")
+        for fid in nums:
+            self.assertIn(f'data-for="{fid}"', self.html, f"{fid} 没有对应的滑块")
+
+    def test_slider_range_matches_number_field(self):
+        for fid, a in self._number_inputs().items():
+            m = re.search(r'<input\b[^>]*data-for="%s"[^>]*>' % fid, self.html)
+            self.assertIsNotNone(m, f"{fid} 找不到滑块标签")
+            s = self._attrs(m.group(0))
+            for k in ("min", "max"):
+                self.assertEqual(s.get(k), a.get(k), f"{fid} 滑块 {k} 与数字框不一致")
+
+    def test_custom_state_chip_exists(self):
+        """拖滑块后要点亮「自定义」，这个状态灯必须存在且不是可点档位。"""
+        self.assertIn('data-dpreset="custom"', self.html)
+        self.assertIsNone(re.search(r'<button[^>]*data-dpreset="custom"', self.html),
+                          "「自定义」只是状态灯，不该做成可点按钮")
 
 
 if __name__ == "__main__":

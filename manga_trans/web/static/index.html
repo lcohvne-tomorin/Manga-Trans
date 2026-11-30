@@ -605,41 +605,51 @@
                   title="日常用，标准漫画页的默认平衡点">标准</button>
           <button type="button" class="preset-chip" data-dpreset="loose"
                   title="宁可多检也不错漏，漏框多时用">宽松</button>
+          <span class="preset-chip state" data-dpreset="custom"
+                title="拖动或改写任一参数后亮起：当前值不再等于任何一档预设">自定义</span>
         </div>
-        <p class="hint-inline">点预设只改下面 8 个数字，不会立刻重扫；要回去重新检测才生效（顶栏勾「强制重扫」）。</p>
+        <p class="hint-inline">点预设会把下面 8 个滑块一起推到对应位置；之后动任意一个滑块，灵敏度就变成「自定义」。改完不会立刻重扫，要重检才生效（顶栏勾「强制重扫」）。</p>
 
-        <div class="grid-2 mt-10">
-          <div class="mini-field">
+        <div class="det-list mt-10">
+          <div class="det-row">
             <label for="dLuma" title="区域平均亮度的下限。画面里的灰底、回忆色、被压暗的气泡都会被它挡掉。">最低亮度</label>
+            <input type="range" class="det-slider" data-for="dLuma" min="60" max="255" step="5" aria-label="最低亮度">
             <input id="dLuma" type="number" min="60" max="255" step="5">
           </div>
-          <div class="mini-field">
+          <div class="det-row">
             <label for="dMaxArea" title="单个区域面积占整页的上限。整页大的旁白框会被它挡掉。">最大面积比</label>
+            <input type="range" class="det-slider" data-for="dMaxArea" min="0.05" max="0.8" step="0.01" aria-label="最大面积比">
             <input id="dMaxArea" type="number" min="0.05" max="0.8" step="0.01">
           </div>
-          <div class="mini-field">
+          <div class="det-row">
             <label for="dStroke" title="笔画连通块的平均面积下限。字很小、笔画很细时会低于这个值。">最小笔画面积</label>
+            <input type="range" class="det-slider" data-for="dStroke" min="3" max="100" step="1" aria-label="最小笔画面积">
             <input id="dStroke" type="number" min="3" max="100" step="1">
           </div>
-          <div class="mini-field">
+          <div class="det-row">
             <label for="dGap" title="把描边的细小缺口膨胀闭合。每 +1 约能补 2px 缺口；超过 4 会把相邻笔画粘在一起。">缺口闭运算</label>
+            <input type="range" class="det-slider" data-for="dGap" min="0" max="8" step="1" aria-label="缺口闭运算">
             <input id="dGap" type="number" min="0" max="8" step="1">
           </div>
-          <div class="mini-field">
+          <div class="det-row">
             <label for="dCirc" title="区域边界的圆度 4πA/P²。气泡≈0.8，人物轮廓缝隙≈0.3。爆炸型、云朵型气泡会被它挡掉。">最小圆度</label>
-            <input id="dCirc" type="number" min="0.1" max="1" step="0.05">
+            <input type="range" class="det-slider" data-for="dCirc" min="0.1" max="1" step="0.01" aria-label="最小圆度">
+            <input id="dCirc" type="number" min="0.1" max="1" step="0.01">
           </div>
-          <div class="mini-field">
+          <div class="det-row">
             <label for="dCharlike" title="区域里至少要几个「像字」的连通块。只有一个字的气泡会被它挡掉。">最少字块数</label>
+            <input type="range" class="det-slider" data-for="dCharlike" min="1" max="20" step="1" aria-label="最少字块数">
             <input id="dCharlike" type="number" min="1" max="20" step="1">
           </div>
-          <div class="mini-field">
+          <div class="det-row">
             <label for="dLineInk" title="长线条占油墨的比例上限。气泡里被速度线、拟声词穿过时会超限。">长线条上限</label>
-            <input id="dLineInk" type="number" min="0.05" max="1" step="0.05">
+            <input type="range" class="det-slider" data-for="dLineInk" min="0.05" max="1" step="0.01" aria-label="长线条上限">
+            <input id="dLineInk" type="number" min="0.05" max="1" step="0.01">
           </div>
-          <div class="mini-field">
+          <div class="det-row">
             <label for="dFill" title="区域填充率下限。被线条切成几块、形状很碎时会被它挡掉。">最小填充率</label>
-            <input id="dFill" type="number" min="0.2" max="0.95" step="0.05">
+            <input type="range" class="det-slider" data-for="dFill" min="0.2" max="0.95" step="0.01" aria-label="最小填充率">
+            <input id="dFill" type="number" min="0.2" max="0.95" step="0.01">
           </div>
         </div>
 

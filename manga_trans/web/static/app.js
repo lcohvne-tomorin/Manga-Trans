@@ -1681,6 +1681,7 @@ async function openSettings() {
     $("dLuma").value = c.detect.min_luma ?? 165;
     $("dFill").value = c.detect.min_fill ?? 0.5;
     $("dFreeText").checked = c.detect.free_text !== false;
+    syncAllDetectSliders();
     syncDetectPreset();
 
     $("cfgStatus").textContent = c.api.api_key_masked ? "当前 Key：" + c.api.api_key_masked : "尚未配置 Key";
@@ -1709,9 +1710,25 @@ const DETECT_FIELDS = {
   max_line_ink: "dLineInk", min_fill: "dFill",
 };
 
+function detectSlider(id) {
+  return document.querySelector('.det-slider[data-for="' + id + '"]');
+}
+
+/* 把当前值换算成已填充百分比写进 --p，轨道渐变靠它上色 */
+function paintDetectSlider(id) {
+  const r = detectSlider(id);
+  if (!r || r.value === "") return;
+  const lo = parseFloat(r.min);
+  const hi = parseFloat(r.max);
+  const v = parseFloat(r.value);
+  const p = hi > lo ? ((v - lo) / (hi - lo)) * 100 : 0;
+  r.style.setProperty("--p", Math.max(0, Math.min(100, p)).toFixed(2) + "%");
+}
+
 function markDetectPreset(name) {
+  const on = name || "custom";
   document.querySelectorAll(".preset-chip[data-dpreset]").forEach((b) => {
-    b.classList.toggle("on", b.dataset.dpreset === name);
+    b.classList.toggle("on", b.dataset.dpreset === on);
   });
 }
 
@@ -1719,10 +1736,21 @@ function applyDetectPreset(name) {
   const p = DETECT_PRESETS[name];
   if (!p) return;
   for (const [k, id] of Object.entries(DETECT_FIELDS)) $(id).value = p[k];
+  syncAllDetectSliders();
   markDetectPreset(name);
 }
 
-/* 手改任一数字后，如果不再等于任何一档就摘掉高亮 */
+/* 读数前先把 8 个滑块推到数字所在位置（配完置 / 打开面板时用） */
+function syncAllDetectSliders() {
+  for (const id of Object.values(DETECT_FIELDS)) {
+    const r = detectSlider(id);
+    if (!r || $(id).value === "") continue;
+    r.value = $(id).value;
+    paintDetectSlider(id);
+  }
+}
+
+/* 手改任一数字或拖任一滑块后，等于某档就点亮那档，否则亮「自定义」 */
 function syncDetectPreset() {
   const cur = {};
   for (const [k, id] of Object.entries(DETECT_FIELDS)) cur[k] = parseFloat($(id).value);
@@ -1732,7 +1760,7 @@ function syncDetectPreset() {
       return;
     }
   }
-  markDetectPreset(null);
+  markDetectPreset("custom");
 }
 
 async function saveSettings() {
@@ -1933,11 +1961,26 @@ function bind() {
     };
   });
 
-  document.querySelectorAll(".preset-chip[data-dpreset]").forEach((chip) => {
+  document.querySelectorAll("button.preset-chip[data-dpreset]").forEach((chip) => {
     chip.onclick = () => applyDetectPreset(chip.dataset.dpreset);
   });
   for (const id of Object.values(DETECT_FIELDS)) {
-    $(id).addEventListener("input", syncDetectPreset);
+    const num = $(id);
+    const rng = detectSlider(id);
+    num.addEventListener("input", () => {
+      if (rng && num.value !== "") {
+        rng.value = num.value;
+        paintDetectSlider(id);
+      }
+      syncDetectPreset();
+    });
+    if (rng) {
+      rng.addEventListener("input", () => {
+        num.value = rng.value;
+        paintDetectSlider(id);
+        syncDetectPreset();
+      });
+    }
   }
 
   // 页内目录浏览器
