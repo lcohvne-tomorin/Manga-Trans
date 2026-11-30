@@ -66,8 +66,12 @@ class StoreTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.src = Path(self._tmp.name) / "manga"
         self.src.mkdir()
+        # 隔离日志目录，别把测试产生的隔离记录写进项目自己的 data/
+        self._old_data_dir = store.DATA_DIR
+        store.DATA_DIR = Path(self._tmp.name) / "data"
 
     def tearDown(self):
+        store.DATA_DIR = self._old_data_dir
         self._tmp.cleanup()
 
     def test_save_load_roundtrip(self):
