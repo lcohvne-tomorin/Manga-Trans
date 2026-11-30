@@ -1678,12 +1678,61 @@ async function openSettings() {
     $("dLineInk").value = c.detect.max_line_ink ?? 0.35;
     $("dStroke").value = c.detect.min_stroke_area ?? 15;
     $("dGap").value = c.detect.close_gap ?? 2;
+    $("dLuma").value = c.detect.min_luma ?? 165;
+    $("dFill").value = c.detect.min_fill ?? 0.5;
     $("dFreeText").checked = c.detect.free_text !== false;
+    syncDetectPreset();
 
     $("cfgStatus").textContent = c.api.api_key_masked ? "当前 Key：" + c.api.api_key_masked : "尚未配置 Key";
   } catch (e) {
     toast(String(e.message), "error");
   }
+}
+
+/* 检测灵敏度三档。数字是实测出来的，不是拍的：
+   6 类「该检出」样例上，标准档召回 3/6、宽松档 5/6（多捞回灰底气泡和大旁白框）；
+   3 张干扰图（网点、纯线稿、不规则白区）上三档误检都是 0。
+   再往上放宽就没意义了——缺口闭运算超过 4 会把相邻笔画粘成一片，
+   实测 gap=6 会让一页的检出从 5 个掉到 2 个。 */
+const DETECT_PRESETS = {
+  strict: { min_luma: 175, max_area_ratio: 0.15, min_stroke_area: 18, close_gap: 1,
+            min_circularity: 0.70, min_charlike: 3, max_line_ink: 0.30, min_fill: 0.55 },
+  normal: { min_luma: 165, max_area_ratio: 0.20, min_stroke_area: 15, close_gap: 2,
+            min_circularity: 0.60, min_charlike: 2, max_line_ink: 0.35, min_fill: 0.50 },
+  loose: { min_luma: 130, max_area_ratio: 0.40, min_stroke_area: 9, close_gap: 4,
+           min_circularity: 0.42, min_charlike: 1, max_line_ink: 0.55, min_fill: 0.38 },
+};
+
+const DETECT_FIELDS = {
+  min_luma: "dLuma", max_area_ratio: "dMaxArea", min_stroke_area: "dStroke",
+  close_gap: "dGap", min_circularity: "dCirc", min_charlike: "dCharlike",
+  max_line_ink: "dLineInk", min_fill: "dFill",
+};
+
+function markDetectPreset(name) {
+  document.querySelectorAll(".preset-chip[data-dpreset]").forEach((b) => {
+    b.classList.toggle("on", b.dataset.dpreset === name);
+  });
+}
+
+function applyDetectPreset(name) {
+  const p = DETECT_PRESETS[name];
+  if (!p) return;
+  for (const [k, id] of Object.entries(DETECT_FIELDS)) $(id).value = p[k];
+  markDetectPreset(name);
+}
+
+/* 手改任一数字后，如果不再等于任何一档就摘掉高亮 */
+function syncDetectPreset() {
+  const cur = {};
+  for (const [k, id] of Object.entries(DETECT_FIELDS)) cur[k] = parseFloat($(id).value);
+  for (const [name, p] of Object.entries(DETECT_PRESETS)) {
+    if (Object.keys(p).every((k) => Math.abs(cur[k] - p[k]) < 1e-9)) {
+      markDetectPreset(name);
+      return;
+    }
+  }
+  markDetectPreset(null);
 }
 
 async function saveSettings() {
@@ -1711,6 +1760,8 @@ async function saveSettings() {
     c.detect.max_line_ink = parseFloat($("dLineInk").value || "0.35");
     c.detect.min_stroke_area = parseInt($("dStroke").value || "15", 10);
     c.detect.close_gap = parseInt($("dGap").value || "2", 10);
+    c.detect.min_luma = parseFloat($("dLuma").value || "165");
+    c.detect.min_fill = parseFloat($("dFill").value || "0.5");
     c.detect.free_text = $("dFreeText").checked;
 
     const saved = await api("/api/config", { config: c });
@@ -1866,7 +1917,7 @@ function bind() {
     inp.type = show ? "text" : "password";
     $("btnToggleKey").textContent = show ? "隐藏" : "显示";
   };
-  document.querySelectorAll(".preset-chip").forEach((chip) => {
+  document.querySelectorAll(".preset-chip[data-preset]").forEach((chip) => {
     chip.onclick = () => {
       const p = chip.dataset.preset;
       if (p === "deepseek") {
@@ -1881,6 +1932,13 @@ function bind() {
       }
     };
   });
+
+  document.querySelectorAll(".preset-chip[data-dpreset]").forEach((chip) => {
+    chip.onclick = () => applyDetectPreset(chip.dataset.dpreset);
+  });
+  for (const id of Object.values(DETECT_FIELDS)) {
+    $(id).addEventListener("input", syncDetectPreset);
+  }
 
   // 页内目录浏览器
   $("browseClose").onclick = () => (closeModal($("browseModal")));

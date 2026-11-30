@@ -634,6 +634,67 @@ class TranslatePromptTest(unittest.TestCase):
         self.assertIn("不要翻译、不要输出", seen["user"])
 
 
+class DetectTuningTest(unittest.TestCase):
+    """检测调参：能被诊断出原因，放宽对应阈值就能救回漏检。"""
+
+    @staticmethod
+    def _gray_bubble():
+        """灰底气泡：默认 min_luma=165 会判成「画面」而漏掉。"""
+        import numpy as np
+        from PIL import Image, ImageDraw
+
+        im = Image.new("RGB", (600, 480), "white")
+        d = ImageDraw.Draw(im)
+        d.ellipse([170, 140, 430, 340], fill=(150, 150, 150), outline=(0, 0, 0), width=3)
+        for i in range(4):  # 几个方块冒充字块（单个 400px，落在 15~900 的「像字」区间）
+            x = 232 + i * 44
+            d.rectangle([x, 226, x + 20, 246], fill=(0, 0, 0))
+        return np.array(im)
+
+    def _run(self, **over):
+        from manga_trans import detect
+
+        cfg = dict(cfg_mod.DEFAULTS["detect"])
+        cfg.update(over)
+        trace: list = []
+        boxes = detect.detect_page(self._gray_bubble(), cfg, trace=trace)
+        return [b for b in boxes if b["kind"] != "free"], trace
+
+    def test_trace_points_at_the_culprit(self):
+        """默认阈值下漏检，trace 要指名道姓说是亮度卡掉的。"""
+        boxes, trace = self._run()
+        self.assertEqual(boxes, [], "灰底气泡不该在默认阈值下被检出")
+        reasons = {t["reject"] for t in trace if t["rect"][2] * t["rect"][3] > 5000}
+        self.assertIn("luma", reasons, f"没定位到亮度原因：{reasons}")
+        luma_hits = [t for t in trace if t.get("reject") == "luma"]
+        self.assertTrue(all("got" in t and "limit" in t for t in luma_hits),
+                        "trace 要带上实际值与阈值，否则没法判断差多少")
+
+    def test_lowering_luma_recovers_it(self):
+        boxes, _ = self._run(min_luma=130)
+        self.assertEqual(len(boxes), 1, f"放宽亮度后应检出 1 个，实际 {len(boxes)}")
+
+    def test_trace_does_not_change_result(self):
+        """传 trace 是纯观察，不能影响检测结果。"""
+        from manga_trans import detect
+
+        img = self._gray_bubble()
+        plain = detect.detect_page(img, cfg_mod.DEFAULTS["detect"])
+        self.assertEqual(len(plain), len(detect.detect_page(img, cfg_mod.DEFAULTS["detect"], trace=[])))
+
+    def test_defaults_are_the_standard_preset(self):
+        """前端「标准」档写死的数字必须和 DEFAULTS 一致，否则一开面板就显示错档。"""
+        # 与 app.js 的 DETECT_PRESETS.normal 对应
+        expect = {
+            "min_luma": 165, "max_area_ratio": 0.20, "min_stroke_area": 15,
+            "close_gap": 2, "min_circularity": 0.60, "min_charlike": 2,
+            "max_line_ink": 0.35, "min_fill": 0.50,
+        }
+        d = cfg_mod.DEFAULTS["detect"]
+        for k, v in expect.items():
+            self.assertEqual(d[k], v, f"{k} 默认值与「标准」档不一致")
+
+
 class DetectSampleTest(unittest.TestCase):
     @unittest.skipUnless((ROOT / "samples" / "page001.jpg").is_file(), "样例图缺失")
     def test_sample_page_finds_boxes(self):

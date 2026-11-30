@@ -597,33 +597,62 @@
       </div>
 
       <div class="tab-pane" data-pane="detect" hidden>
-        <p class="hint-inline">调整后需勾上顶栏「强制重扫」再运行检测才会重新扫描已处理页面。</p>
+        <div class="preset-row">
+          <span class="muted small">灵敏度：</span>
+          <button type="button" class="preset-chip" data-dpreset="strict"
+                  title="阈值收紧，画面复杂、误检多时用">严格</button>
+          <button type="button" class="preset-chip on" data-dpreset="normal"
+                  title="日常用，标准漫画页的默认平衡点">标准</button>
+          <button type="button" class="preset-chip" data-dpreset="loose"
+                  title="宁可多检也不错漏，漏框多时用">宽松</button>
+        </div>
+        <p class="hint-inline">点预设只改下面 8 个数字，不会立刻重扫；要回去重新检测才生效（顶栏勾「强制重扫」）。</p>
+
         <div class="grid-2 mt-10">
           <div class="mini-field">
-            <label for="dCirc">最小圆度 (min_circularity)</label>
-            <input id="dCirc" type="number" min="0.1" max="1" step="0.05">
+            <label for="dLuma" title="区域平均亮度的下限。画面里的灰底、回忆色、被压暗的气泡都会被它挡掉。">最低亮度</label>
+            <input id="dLuma" type="number" min="60" max="255" step="5">
           </div>
           <div class="mini-field">
-            <label for="dMaxArea">最大面积比 (max_area_ratio)</label>
+            <label for="dMaxArea" title="单个区域面积占整页的上限。整页大的旁白框会被它挡掉。">最大面积比</label>
             <input id="dMaxArea" type="number" min="0.05" max="0.8" step="0.01">
           </div>
           <div class="mini-field">
-            <label for="dCharlike">最少字块数 (min_charlike)</label>
-            <input id="dCharlike" type="number" min="1" max="20" step="1">
-          </div>
-          <div class="mini-field">
-            <label for="dLineInk">长线条上限 (max_line_ink)</label>
-            <input id="dLineInk" type="number" min="0.05" max="1" step="0.05">
-          </div>
-          <div class="mini-field">
-            <label for="dStroke">最小笔画面积 (min_stroke_area)</label>
+            <label for="dStroke" title="笔画连通块的平均面积下限。字很小、笔画很细时会低于这个值。">最小笔画面积</label>
             <input id="dStroke" type="number" min="3" max="100" step="1">
           </div>
           <div class="mini-field">
-            <label for="dGap">缺口闭运算 (close_gap)</label>
+            <label for="dGap" title="把描边的细小缺口膨胀闭合。每 +1 约能补 2px 缺口；超过 4 会把相邻笔画粘在一起。">缺口闭运算</label>
             <input id="dGap" type="number" min="0" max="8" step="1">
           </div>
+          <div class="mini-field">
+            <label for="dCirc" title="区域边界的圆度 4πA/P²。气泡≈0.8，人物轮廓缝隙≈0.3。爆炸型、云朵型气泡会被它挡掉。">最小圆度</label>
+            <input id="dCirc" type="number" min="0.1" max="1" step="0.05">
+          </div>
+          <div class="mini-field">
+            <label for="dCharlike" title="区域里至少要几个「像字」的连通块。只有一个字的气泡会被它挡掉。">最少字块数</label>
+            <input id="dCharlike" type="number" min="1" max="20" step="1">
+          </div>
+          <div class="mini-field">
+            <label for="dLineInk" title="长线条占油墨的比例上限。气泡里被速度线、拟声词穿过时会超限。">长线条上限</label>
+            <input id="dLineInk" type="number" min="0.05" max="1" step="0.05">
+          </div>
+          <div class="mini-field">
+            <label for="dFill" title="区域填充率下限。被线条切成几块、形状很碎时会被它挡掉。">最小填充率</label>
+            <input id="dFill" type="number" min="0.2" max="0.95" step="0.05">
+          </div>
         </div>
+
+        <p class="hint-inline mt-12">
+          <b>漏框怎么调</b>：灰底或压暗的气泡 → 调低「最低亮度」；整页大旁白框 → 调高「最大面积比」；
+          字很小 → 调低「最小笔画面积」；气泡描边有断口 → 调高「缺口闭运算」；
+          框里被长线穿过 → 调高「长线条上限」并调低「最小填充率」。
+        </p>
+        <p class="hint-inline">
+          调不动的三类：描边缺口超过约 12px、爆炸型/云朵型气泡（圆度只有 0.15）、框内线条比文字还多。
+          这些用「补框」直接圈更快（`N` 矩形 / `P` 钢笔）。
+        </p>
+
         <label class="chk-row mt-12">
           <input type="checkbox" id="dFreeText">
           <div>

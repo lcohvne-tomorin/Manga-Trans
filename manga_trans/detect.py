@@ -94,8 +94,12 @@ def _enclosed_by_main_network(sel: np.ndarray, x0: int, y0: int, dark: np.ndarra
     return bw2 > w * span and bh2 > h * span
 
 
-def detect_page(img_rgb: np.ndarray, cfg: dict) -> list[dict]:
-    """返回候选文字区域列表（未翻译的原始框）。"""
+def detect_page(img_rgb: np.ndarray, cfg: dict, trace: list | None = None) -> list[dict]:
+    """返回候选文字区域列表（未翻译的原始框）。
+
+    trace：可选列表。传入时，每个被丢弃的候选区域都会追加一条
+    `{rect, reject, ...数值}`，用来看「这块为什么没被识别」。正常调用传 None。
+    """
     h, w = img_rgb.shape[:2]
     page_area = float(h * w)
     gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
@@ -135,20 +139,30 @@ def detect_page(img_rgb: np.ndarray, cfg: dict) -> list[dict]:
     min_charlike = int(cfg.get("min_charlike", 2))
     max_line_ink = float(cfg.get("max_line_ink", 0.35))
 
+    def _drop(x: int, y: int, bw: int, bh: int, why: str, **kv) -> None:
+        """记录一次拒绝（只在 trace 打开时生效）。"""
+        if trace is not None:
+            trace.append({"rect": [x, y, bw, bh], "reject": why, **kv})
+
     for i in range(1, n):
         x, y, bw, bh, area = (int(v) for v in stats[i])
         if bw < 28 or bh < 24:
+            _drop(x, y, bw, bh, "too_small", got=f"{bw}x{bh}", limit="28x24")
             continue
         ratio = area / page_area
         if ratio < min_r or ratio > max_r:
+            _drop(x, y, bw, bh, "area_ratio", got=round(ratio, 5),
+                  limit=[min_r, max_r])
             continue
         fill_ratio = area / float(bw * bh)
         if fill_ratio < min_fill:      # 网点铺满的画格会碎成 fill≈0.3 的碎块
+            _drop(x, y, bw, bh, "fill", got=round(fill_ratio, 3), limit=min_fill)
             continue
 
         sub = gray[y:y + bh, x:x + bw]
         lab = labels[y:y + bh, x:x + bw] == i
         if lab.sum() < 50:
+            _drop(x, y, bw, bh, "region_px", got=int(lab.sum()), limit=50)
             continue
 
         # 文字外接框（暗像素）—— 注意：白域本身不含文字笔画，
@@ -157,6 +171,7 @@ def detect_page(img_rgb: np.ndarray, cfg: dict) -> list[dict]:
         full[y:y + bh, x:x + bw] = lab.astype(np.uint8)
         poly, contour = _region_polygon(full)
         if len(poly) < 3 or contour is None:
+            _drop(x, y, bw, bh, "no_contour")
             continue
 
         # 圆度 4πA/P²：气泡是闭合的圆润曲线（≈0.8），人物轮廓围出来的白区
@@ -169,33 +184,44 @@ def detect_page(img_rgb: np.ndarray, cfg: dict) -> list[dict]:
         cv2.fillPoly(region, [np.array(poly, dtype=np.int32)], 1)
         sel = region[y:y + bh, x:x + bw] > 0
         if sel.sum() < 50:
+            _drop(x, y, bw, bh, "sel_px", got=int(sel.sum()), limit=50)
             continue
 
         luma = float(sub[sel].mean())
         if luma < min_luma:
+            _drop(x, y, bw, bh, "luma", got=round(luma, 1), limit=min_luma)
             continue
 
         dark_in = (sub < STROKE_DARK) & sel
         text_ratio = float(dark_in.sum()) / float(sel.sum())
         if text_ratio < min_tr or text_ratio > max_tr:
+            _drop(x, y, bw, bh, "text_ratio", got=round(text_ratio, 4),
+                  limit=[min_tr, max_tr])
             continue
 
         ys_, xs_ = np.where(dark_in)
         if len(xs_) < 8:
+            _drop(x, y, bw, bh, "ink_px", got=len(xs_), limit=8)
             continue
         tx0, tx1 = int(xs_.min()) + x, int(xs_.max()) + x
         ty0, ty1 = int(ys_.min()) + y, int(ys_.max()) + y
         tw, th = tx1 - tx0, ty1 - ty0
         if tw < 10 or th < 10:
+            _drop(x, y, bw, bh, "text_box", got=f"{tw}x{th}", limit="10x10")
             continue
 
         # 笔画 vs 网点：文字笔画的连通块明显更大，网点则是成千上万个 2~4 像素小点。
         nn, _, ss, _ = cv2.connectedComponentsWithStats(dark_in.astype(np.uint8), 8)
         sizes_all = [int(ss[k][4]) for k in range(1, nn) if ss[k][4] >= 3]
         if not sizes_all:
+            _drop(x, y, bw, bh, "no_stroke")
             continue
         mean_stroke = float(np.mean(sizes_all))
         if mean_stroke < float(cfg.get("min_stroke_area", 15)) or len(sizes_all) > int(cfg.get("max_strokes", 400)):
+            _drop(x, y, bw, bh, "stroke", got=round(mean_stroke, 1),
+                  strokes=len(sizes_all),
+                  limit=[float(cfg.get("min_stroke_area", 15)),
+                         int(cfg.get("max_strokes", 400))])
             continue
 
         # 字块 vs 长线条：真文字是一堆大小相近的小连通块；线稿是被切开的长曲线。
@@ -204,8 +230,10 @@ def detect_page(img_rgb: np.ndarray, cfg: dict) -> list[dict]:
         total_ink = sum(sizes) or 1
         line_ink = sum(s for s in sizes if s > 900) / total_ink
         if line_ink > max_line_ink:
+            _drop(x, y, bw, bh, "line_ink", got=round(line_ink, 3), limit=max_line_ink)
             continue
         if charlike < min_charlike:
+            _drop(x, y, bw, bh, "charlike", got=charlike, limit=min_charlike)
             continue
 
         # 形状：圆润的闭合气泡，或填得很满的矩形旁白框；其余算画面缝隙
@@ -213,10 +241,12 @@ def detect_page(img_rgb: np.ndarray, cfg: dict) -> list[dict]:
         fill_c = c_area / float(bw * bh) if bw * bh else 0.0
         rect_like = fill_c >= 0.93 and ratio <= 0.12
         if not rect_like and circ < min_circ:
+            _drop(x, y, bw, bh, "circularity", got=round(circ, 3), limit=min_circ)
             continue
 
         # 包住这块白区的线，如果属于横跨大半页的主线网，那就是画的一部分
         if _enclosed_by_main_network(sel, x, y, dark, lab_dark, st_dark, w, h, cfg):
+            _drop(x, y, bw, bh, "main_network")
             continue
 
         kind = _classify(area, bw, bh, tw, th)

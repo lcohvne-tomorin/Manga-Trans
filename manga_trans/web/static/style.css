@@ -1986,6 +1986,13 @@ details.collapsible:not([open]) > summary::after {
   background: var(--accent-soft);
 }
 
+.preset-chip.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .input-with-btn {
   display: flex;
   gap: 6px;
