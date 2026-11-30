@@ -6,7 +6,13 @@ __pycache__/
 # 本机配置（含加密后的 key）与中间产物，不进库
 data/config.json
 data/models/
-samples_zh/
+data/fonts/
+# 环境变量方式存 key 时可能出现的文件
+.env
+.env.*
+# 译文输出目录 <源>_zh/ 及其 .mangatrans 元数据
+*_zh/
+.mangatrans/
 *.egg-info/
 # 助手的工作记忆，属于本机状态
 .workbuddy/
