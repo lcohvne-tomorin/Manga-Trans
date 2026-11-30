@@ -996,22 +996,26 @@ kbd {
   cursor: grabbing;
 }
 
-.add-banner {
-  position: sticky;
-  top: 10px;
-  z-index: 15;
-  display: inline-flex;
+/* 补框方式选择器：工具栏里的一段，不再是画布上的浮层。
+   hidden 必须显式压掉 display:flex——作者样式优先于浏览器对 [hidden] 的 display:none，
+   否则这个控件会一直挂在界面上。 */
+.add-tools {
+  display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 7px 14px;
-  border-radius: 99px;
-  background: var(--glass);
-  backdrop-filter: blur(10px);
+  gap: 3px;
+  padding: 2px 3px;
+  border-radius: 8px;
+  background: var(--bg-card);
   border: 1px solid var(--accent-border);
-  box-shadow: var(--shadow-md);
-  font-size: 12px;
-  color: var(--text);
-  margin: 0 auto 12px;
+}
+
+/* 工具栏本来就快满了，这里的按钮比常规 seg 再瘦一圈，免得一进补框就换行 */
+.add-tools .segbtn {
+  padding: 3px 7px;
+}
+
+.add-tools[hidden] {
+  display: none;
 }
 
 .canvas {

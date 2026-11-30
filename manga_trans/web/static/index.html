@@ -184,6 +184,20 @@
         </button>
       </div>
 
+      <!-- 补框方式选择器：只在补框模式出现，占住工具栏这一段的空位，
+           不再浮在画布上——画布可缩放滚动，浮层会跑到侧栏底下 -->
+      <div class="toolbar-group add-tools" id="addBoxBanner" hidden title="补框方式：矩形直接拖框，套索沿文字轮廓圈选">
+        <div class="seg seg-sm" id="addShapeSeg" role="group" aria-label="补框方式">
+          <button type="button" class="segbtn" data-shape="rect" title="按住左键拖出一个矩形">矩形</button>
+          <button type="button" class="segbtn" data-shape="lasso" title="按住左键沿文字轮廓圈一圈，松手自动闭合">套索</button>
+        </div>
+        <button type="button" class="btn icon-only sm ghost" id="btnCancelAdd" title="退出补框 (Esc)">
+          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
       <div class="toolbar-group pager">
         <button class="btn icon-only sm ghost" id="btnPrevPage" type="button" title="上一页 (PageUp)" disabled>
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -217,15 +231,6 @@
     </div>
 
     <div class="canvas-wrap" id="canvasWrap">
-      <div class="add-banner" id="addBoxBanner" hidden>
-        <div class="seg seg-sm" id="addShapeSeg" role="group" aria-label="补框方式">
-          <button type="button" class="segbtn" data-shape="rect" title="按住左键拖出一个矩形">矩形</button>
-          <button type="button" class="segbtn" data-shape="lasso" title="按住左键沿文字轮廓圈一圈，松手自动闭合">套索</button>
-        </div>
-        <span id="addBoxHint">按住左键拖出矩形</span>
-        <button type="button" class="btn-mini" id="btnCancelAdd">退出 (Esc)</button>
-      </div>
-
       <div class="empty-state" id="emptyHint">
         <div class="empty-hero">
           <svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">

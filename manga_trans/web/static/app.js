@@ -1463,12 +1463,7 @@ function setAddShape(shape) {
   document.querySelectorAll("#addShapeSeg .segbtn").forEach((b) => {
     b.classList.toggle("active", b.dataset.shape === S.addShape);
   });
-  const hint = $("addBoxHint");
-  if (hint) {
-    hint.textContent = S.addShape === "lasso"
-      ? "按住左键沿文字轮廓圈一圈，松手自动闭合"
-      : "按住左键拖出矩形";
-  }
+  // 工具栏里放不下长句提示，完整说法在按钮 title 和进入模式时的 toast 里
 }
 
 function setupViewportInteractions() {
