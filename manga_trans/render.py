@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from .config import resolve_font
+from .config import fallback_font_paths, resolve_font
 from .models import Style, TextBox
 
 # 不能出现在行首的标点
@@ -83,6 +83,15 @@ VERT_DASH = set("—―‒–−‐‑⁃﹣－-⸺⸻ーｰ")
 # 拉伸只作用于文字方向，笔画粗细不变，所以看起来仍是一根连续的线/波纹。
 VERT_FULL_SPAN = set("—―﹣－⸺⸻ーｰ〜～~∼〰")
 
+
+def _is_symbol(ch: str) -> bool:
+    """是不是「符号」而不是文字：♪ ♡ ✓ ★ ☀ ♠ ☎ ①、各种 emoji 都算。
+
+    这类字形没有竖排形态，转了只会变成横躺的音符/黑桃，所以竖排里一律正立。
+    Unicode 的 So/Sm/Sk/Sc/No 五类正好覆盖它们；汉字、假名、标点都不在其中。
+    """
+    return unicodedata.category(ch) in ("So", "Sm", "Sk", "Sc", "No")
+
 _FONT_CACHE: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
 
 
@@ -98,11 +107,104 @@ def get_font(path: str, size: int) -> ImageFont.FreeTypeFont:
     return f
 
 
+# ---------------------------------------------------------------- 字体回退
+#
+# 中文主字体（微软雅黑、思源黑体…）普遍没有 ♪ ♡ ✓ ☀ ♠ 这类符号和 emoji，
+# PIL 找不到字形时画的是 .notdef——一个空心方块，也就是「豆腐块」。
+# 这里按字符查覆盖情况：主字体没有就沿回退链找第一个有该字形的字体。
+#
+# 探测固定用 48px 的一份字体实例：小字号下两个不同字形可能栅格化成同样的像素，
+# 拿 10px 的结果判断「有没有这个字」会误判。
+
+# 第 16 平面私用区，正常字体都不会给它字形，拿来当 .notdef 的参照
+_NOTDEF_CHAR = "\U0010FFFD"
+_PROBE_SIZE = 48
+_PROBE_FONTS: dict[str, ImageFont.FreeTypeFont | None] = {}
+_MISSING_CACHE: dict[tuple[str, str], bool] = {}
+_FALLBACK_FONTS: dict[int, list[ImageFont.FreeTypeFont]] = {}
+_CHAR_FONT_CACHE: dict[tuple[str, int, str], ImageFont.FreeTypeFont] = {}
+
+
+def _ink_bytes(font: ImageFont.FreeTypeFont, ch: str) -> bytes:
+    n = int(font.size * 1.6) + 8
+    im = Image.new("L", (n, n), 0)
+    ImageDraw.Draw(im).text((n / 2, n / 2), ch, font=font, fill=255, anchor="mm")
+    return im.tobytes()
+
+
+def _probe_font(path: str) -> ImageFont.FreeTypeFont | None:
+    if path not in _PROBE_FONTS:
+        try:
+            _PROBE_FONTS[path] = ImageFont.truetype(path, _PROBE_SIZE)
+        except Exception:
+            _PROBE_FONTS[path] = None   # 例如只带位图字号的彩色 emoji 字体
+    return _PROBE_FONTS[path]
+
+
+def _has_glyph(font: ImageFont.FreeTypeFont, ch: str) -> bool:
+    """字体里到底有没有这个字（PIL 不暴露 cmap，只能和 .notdef 比像素）。"""
+    path = getattr(font, "path", "")
+    key = (path, ch)
+    got = _MISSING_CACHE.get(key)
+    if got is None:
+        probe = _probe_font(path) or font
+        got = _ink_bytes(probe, ch) != _ink_bytes(probe, _NOTDEF_CHAR)
+        _MISSING_CACHE[key] = got
+    return got
+
+
+def _fallback_fonts(size: int) -> list[ImageFont.FreeTypeFont]:
+    got = _FALLBACK_FONTS.get(size)
+    if got is None:
+        got = []
+        for path in fallback_font_paths():
+            try:
+                got.append(ImageFont.truetype(path, size))
+            except Exception:
+                continue    # 这个字号加载不了就跳过，别为它拖垮整页
+        _FALLBACK_FONTS[size] = got
+    return got
+
+
+def _font_for(font: ImageFont.FreeTypeFont, ch: str) -> ImageFont.FreeTypeFont:
+    """这个字该用哪份字体画：主字体有字形就用它，否则沿回退链找。"""
+    if _has_glyph(font, ch):
+        return font
+    key = (getattr(font, "path", ""), font.size, ch)
+    got = _CHAR_FONT_CACHE.get(key)
+    if got is not None:
+        return got
+    for fb in _fallback_fonts(font.size):
+        if getattr(fb, "path", "") == getattr(font, "path", ""):
+            continue
+        if _has_glyph(fb, ch):
+            _CHAR_FONT_CACHE[key] = fb
+            return fb
+    _CHAR_FONT_CACHE[key] = font   # 谁都没有，仍用主字体（豆腐块至少能看出漏了字）
+    return font
+
+
 def _char_w(font: ImageFont.FreeTypeFont, ch: str) -> float:
+    f = _font_for(font, ch)
     try:
-        return font.getlength(ch)
+        return f.getlength(ch)
     except Exception:
-        return font.size
+        return f.size
+
+
+def _runs(font: ImageFont.FreeTypeFont, text: str) -> list[tuple[str, ImageFont.FreeTypeFont]]:
+    """把一行拆成「同字体的连续片段」，回退字体只影响缺字那几个。
+
+    整行一次性 draw.text 是做不到回退的——一个字体对象画到底，缺字就是豆腐块。
+    """
+    out: list[list] = []
+    for ch in text:
+        f = _font_for(font, ch)
+        if out and out[-1][1] is f:
+            out[-1][0].append(ch)
+        else:
+            out.append([[ch], f])
+    return [("".join(chars), f) for chars, f in out]
 
 
 def is_wide(ch: str) -> bool:
@@ -236,8 +338,18 @@ def area_for(style: Style, polygon: list[list[int]], cfg: dict) -> tuple[int, in
 
 # ---------------------------------------------------------------- 排版计算
 
+# 变体选择符（❤️ 里的 U+FE0F）、零宽连接符、零宽空格……本身不可见，
+# 但按字符排版时它们各占一格，于是「❤️」变成「心 + 一个空格子」。
+# 挑掉它们不改语义，只是别让隐形字符占位。
+_INVISIBLE_RE = re.compile(
+    "[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff"
+    "\ufe00-\ufe0f\U000e0100-\U000e01ef]"
+)
+
+
 def layout(text: str, polygon: list[list[int]], style: Style, cfg: dict) -> dict:
     """算出最终字号与行切分。"""
+    text = _INVISIBLE_RE.sub("", text)
     if style.direction == "v":
         # 半角句点串在竖排里散成一堆歪点，统一成「…」（随后整体旋转 90°）
         text = re.sub(r"\.{2,}", "…", text)
@@ -294,8 +406,9 @@ def layout(text: str, polygon: list[list[int]], style: Style, cfg: dict) -> dict
 
 
 def _char_len(font: ImageFont.FreeTypeFont, s: str) -> float:
+    """整行宽度：按字体分段量，回退字体那几段用它们自己的字宽。"""
     try:
-        return font.getlength(s)
+        return sum(f.getlength(part) for part, f in _runs(font, s))
     except Exception:
         return len(s) * font.size
 
@@ -303,7 +416,6 @@ def _char_len(font: ImageFont.FreeTypeFont, s: str) -> float:
 # ---------------------------------------------------------------- 绘制
 
 _TILE_CACHE: dict[tuple[str, int, str], Image.Image | None] = {}
-_MISSING_CACHE: dict[tuple[str, str], bool] = {}
 
 
 def _glyph_tile(font: ImageFont.FreeTypeFont, ch: str) -> Image.Image | None:
@@ -357,23 +469,6 @@ def _paste_rotated(img: Image.Image, ch: str, cx: float, cy: float,
     _paste_tile(img, tile, cx, cy, color)
 
 
-def _has_glyph(font: ImageFont.FreeTypeFont, ch: str) -> bool:
-    """字体里到底有没有这个字（PIL 不暴露 cmap，只能和 .notdef 比像素）。"""
-    key = (getattr(font, "path", ""), ch)
-    got = _MISSING_CACHE.get(key)
-    if got is None:
-        n = int(font.size * 1.6) + 8
-
-        def draw_once(c: str) -> bytes:
-            im = Image.new("L", (n, n), 0)
-            ImageDraw.Draw(im).text((n / 2, n / 2), c, font=font, fill=255, anchor="mm")
-            return im.tobytes()
-
-        got = draw_once(ch) != draw_once("\ue000")
-        _MISSING_CACHE[key] = got
-    return got
-
-
 def _draw_vertical_form(img: Image.Image, ch: str, cx: float, cy: float,
                         font: ImageFont.FreeTypeFont, color) -> bool:
     """能直接画竖排专用字形就画，返回是否成功。
@@ -408,6 +503,29 @@ def _paste_bar(img: Image.Image, cx: float, y0: float, y1: float,
     _paste_tile(img, tile, cx, (y0 + y1) / 2.0, color)
 
 
+def _draw_line(draw: ImageDraw.ImageDraw, x0: float, width: float | None, cy: float,
+               text: str, font: ImageFont.FreeTypeFont, color, align: str) -> None:
+    """画一整行：按字体分段，缺字的那几个字换成回退字体。
+
+    基线对齐：PIL 的 'm' 锚点在「上下缘正中」，也就是 (ascent-descent)/2 处，
+    这里换算成基线统一画，一行里混了不同字体也不会上下跳。
+    整行同字体时位置与旧的 anchor="mm"/"lm"/"rm" 逐像素一致。
+    """
+    runs = _runs(font, text)
+    total = sum(f.getlength(part) for part, f in runs)
+    if align == "left":
+        x = x0
+    elif align == "right":
+        x = x0 + (width or 0) - total
+    else:
+        x = x0 + ((width or 0) - total) / 2.0
+    ascent, descent = font.getmetrics()
+    base_y = cy + (ascent - descent) / 2.0
+    for part, f in runs:
+        draw.text((x, base_y), part, font=f, fill=color, anchor="ls")
+        x += f.getlength(part)
+
+
 def draw_text(img: Image.Image, box: TextBox, style: Style, cfg: dict) -> dict:
     """把译文画到图上，返回排版信息（供 UI 展示）。"""
     text = (box.tgt_text or "").strip()
@@ -433,6 +551,8 @@ def draw_text(img: Image.Image, box: TextBox, style: Style, cfg: dict) -> dict:
             while i < len(col):
                 ch = col[i]
                 cy = top + (i + 0.5) * gap
+                # 这个字主字体没有时，换成真正带它的字体（♪ ♡ ✓ ☀ 😀…）
+                f = _font_for(font, ch)
                 if ch in VERT_DASH:
                     j = i
                     while j + 1 < len(col) and col[j + 1] in VERT_DASH:
@@ -440,22 +560,26 @@ def draw_text(img: Image.Image, box: TextBox, style: Style, cfg: dict) -> dict:
                     if j > i:
                         # 「——」「ーー」连写：画一根连续的竖线，别在字缝里断开
                         _paste_bar(img, cx, top + i * gap, top + (j + 1) * gap,
-                                   _dash_thickness(font, ch, size), color)
+                                   _dash_thickness(f, ch, size), color)
                     else:
-                        _paste_rotated(img, ch, cx, cy, font, color,
+                        _paste_rotated(img, ch, cx, cy, f, color,
                                        gap if ch in VERT_FULL_SPAN else 0.0)
                     i = j + 1
                     continue
                 if ch in VERT_ROTATE:
                     if not _draw_vertical_form(img, ch, cx, cy, font, color):
-                        _paste_rotated(img, ch, cx, cy, font, color,
+                        _paste_rotated(img, ch, cx, cy, f, color,
                                        gap if ch in VERT_FULL_SPAN else 0.0)
                 elif ch in VERT_CORNER:
-                    _paste_ink(img, ch, cx + size * 0.22, cy - size * 0.22, font, color)
+                    _paste_ink(img, ch, cx + size * 0.22, cy - size * 0.22, f, color)
                 elif ch in VERT_INK_CENTER:
-                    _paste_ink(img, ch, cx, cy, font, color)
+                    _paste_ink(img, ch, cx, cy, f, color)
+                elif _is_symbol(ch):
+                    # 音符、星号、勾叉、emoji：没有竖排形态，保持正立，
+                    # 按墨迹居中才不会被字面框的留白带偏
+                    _paste_ink(img, ch, cx, cy, f, color)
                 else:
-                    draw.text((cx, cy), ch, font=font, fill=color, anchor="mm")
+                    draw.text((cx, cy), ch, font=f, fill=color, anchor="mm")
                 i += 1
         return {"direction": "v", "size": info["size"], "cols": len(cols),
                 "area": [ax, ay, aw, ah], "lines": len(cols)}
@@ -467,11 +591,11 @@ def draw_text(img: Image.Image, box: TextBox, style: Style, cfg: dict) -> dict:
     for i, ln in enumerate(lines):
         cy = y0 + (i + 0.5) * gap
         if align == "left":
-            draw.text((ox, cy), ln, font=font, fill=color, anchor="lm")
+            _draw_line(draw, ox, aw, cy, ln, font, color, "left")
         elif align == "right":
-            draw.text((ox + aw, cy), ln, font=font, fill=color, anchor="rm")
+            _draw_line(draw, ox, aw, cy, ln, font, color, "right")
         else:
-            draw.text((ox + aw / 2.0, cy), ln, font=font, fill=color, anchor="mm")
+            _draw_line(draw, ox, aw, cy, ln, font, color, "center")
     return {"direction": "h", "size": info["size"], "lines": len(lines),
             "area": [ax, ay, aw, ah], "text_lines": lines}
 

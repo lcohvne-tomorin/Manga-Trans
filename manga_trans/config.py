@@ -277,6 +277,19 @@ _FONT_CANDIDATES = [
 ]
 
 
+# 主字体缺字时的回退字体。顺序即优先级：
+# 符号字体在前（♪ ♡ ✓ ☀ ♠ 这类只有它们有），CJK 字体在后（生僻字、异体字）。
+# 中文主字体普遍没有音符、扑克花色、勾叉和 emoji，不兜底就是一个个豆腐块。
+_SYMBOL_FONT_CANDIDATES = [
+    ("Segoe UI Symbol", ["seguisym.ttf"]),
+    ("Segoe UI Emoji", ["seguiemj.ttf"]),
+    ("Noto Sans Symbols 2", ["NotoSansSymbols2-Regular.ttf", "NotoSansSymbols-Regular.ttf"]),
+    ("Noto Color Emoji", ["NotoColorEmoji.ttf"]),
+    ("Apple Symbols", ["Apple Symbols.ttf"]),
+    ("Symbola", ["Symbola.ttf"]),
+]
+
+
 def _font_dirs() -> list[Path]:
     dirs = [FONT_DIR]
     win = os.environ.get("WINDIR", r"C:\Windows")
@@ -284,6 +297,9 @@ def _font_dirs() -> list[Path]:
     local = os.environ.get("LOCALAPPDATA")
     if local:
         dirs.append(Path(local) / "Microsoft" / "Windows" / "Fonts")
+    # macOS / Linux：同一个函数顺带找一下，省得换平台要改两处
+    dirs += [Path("/System/Library/Fonts"), Path("/Library/Fonts"),
+             Path.home() / "Library" / "Fonts", Path("/usr/share/fonts")]
     return [d for d in dirs if d and d.is_dir()]
 
 
@@ -321,3 +337,28 @@ def resolve_font(preferred: str = "") -> str:
         if p.is_file():
             return str(p)
     return fonts[0]["path"]
+
+
+def fallback_font_paths(primary: str = "") -> list[str]:
+    """主字体缺字时可以顶上的字体，按优先级排序（不包含主字体本身）。
+
+    符号字体排前面：它们才有 ♪ ♡ ✓ ☀ 和 emoji；中文字体排后面，负责生僻字。
+    用户在 data/fonts 里放的字体已经在 discover_fonts() 里，一并作为兜底。
+    """
+    out: list[str] = []
+    seen = {str(primary).lower()}
+    dirs = _font_dirs()
+    for _label, names in _SYMBOL_FONT_CANDIDATES:
+        for d in dirs:
+            for fn in names:
+                p = d / fn
+                key = str(p).lower()
+                if p.is_file() and key not in seen:
+                    seen.add(key)
+                    out.append(str(p))
+    for f in discover_fonts():
+        key = f["path"].lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(f["path"])
+    return out

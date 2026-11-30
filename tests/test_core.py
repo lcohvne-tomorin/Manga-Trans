@@ -272,6 +272,109 @@ class VerticalPunctuationTest(unittest.TestCase):
         self.assertGreater(box[3] - box[1], (box[2] - box[0]) * 3)
 
 
+class MissingGlyphFallbackTest(unittest.TestCase):
+    """主字体缺字（♪ ♡ ✓ ☀）时要走回退字体，不能画成一排豆腐块。"""
+
+    SIZE = 40
+    AREA = 120
+    PROBE = "♪♡✓☀♠☎"
+
+    def setUp(self):
+        self.font_path = cfg_mod.resolve_font("")
+        if not self.font_path:
+            self.skipTest("本机没有可用的中文字体")
+        self.font = render.get_font(self.font_path, self.SIZE)
+        self.missing = [c for c in self.PROBE if not render._has_glyph(self.font, c)]
+        if not self.missing:
+            self.skipTest("本机主字体把这些符号都收了，测不到回退路径")
+
+    def _render(self, text: str, direction: str):
+        from PIL import Image
+
+        img = Image.new("RGB", (self.AREA, self.AREA), "white")
+        poly = [[0, 0], [self.AREA, 0], [self.AREA, self.AREA], [0, self.AREA]]
+        box = TextBox(id=1, polygon=poly, tgt_text=text)
+        style = Style(direction=direction, size=self.SIZE,
+                      area=[0, 0, self.AREA, self.AREA], inset=0.0)
+        render.draw_text(img, box, style, cfg_mod.DEFAULTS)
+        return img
+
+    def _ink(self, img):
+        import numpy as np
+
+        a = np.array(img.convert("L"))
+        ys, xs = np.where(a < 128)
+        self.assertTrue(len(xs), "什么都没画出来")
+        return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+
+    def test_fallback_font_actually_has_the_glyph(self):
+        for ch in self.missing:
+            f = render._font_for(self.font, ch)
+            self.assertNotEqual(getattr(f, "path", "").lower(), self.font_path.lower(),
+                                f"{ch} 没找到回退字体")
+            self.assertTrue(render._has_glyph(f, ch), f"{ch} 换的字体里也没有这个字形")
+
+    def test_primary_font_kept_for_normal_text(self):
+        for ch in "あ汉A。":
+            self.assertIs(render._font_for(self.font, ch), self.font, f"{ch} 不该换字体")
+
+    def test_symbols_count_as_symbols(self):
+        for ch in "♪♡✓★☀♠①":
+            self.assertTrue(render._is_symbol(ch), f"{ch} 应算符号")
+        for ch in "汉あA。、":
+            self.assertFalse(render._is_symbol(ch), f"{ch} 不该算符号")
+
+    def test_symbol_is_upright_in_vertical(self):
+        """竖排里的符号必须正立：墨迹宽高应与横排一致，而不是互换。"""
+        for ch in self.missing:
+            hb = self._ink(self._render(ch, "h"))
+            vb = self._ink(self._render(ch, "v"))
+            hw, hh = hb[2] - hb[0] + 1, hb[3] - hb[1] + 1
+            vw, vh = vb[2] - vb[0] + 1, vb[3] - vb[1] + 1
+            self.assertAlmostEqual(vw, hw, delta=3, msg=f"{ch} 竖排里被转了")
+            self.assertAlmostEqual(vh, hh, delta=3, msg=f"{ch} 竖排里被转了")
+
+    def test_mixed_line_keeps_all_glyphs(self):
+        """横排混排：符号不能把后面的字挤没，也不能全是空白。"""
+        import numpy as np
+
+        img = self._render("歌♪歌", "h")
+        a = np.array(img.convert("L")) < 128
+        cols = np.where(a.any(axis=0))[0]
+        # 三段墨迹之间应有空隙；只数「有墨的列段数」
+        segs, prev = 0, -10
+        for x in cols:
+            if x - prev > 2:
+                segs += 1
+            prev = x
+        self.assertGreaterEqual(segs, 2, "混排后字符粘成一团或丢字")
+
+    def test_plain_line_matches_old_anchor_drawing(self):
+        """没缺字的一行，位置必须和原来的 anchor="mm/lm/rm" 逐像素一致。"""
+        import numpy as np
+        from PIL import Image, ImageDraw
+
+        text = "你真的不是人类吗"
+        for anchor, align, x in (("mm", "center", 250), ("lm", "left", 0), ("rm", "right", 500)):
+            new = Image.new("RGB", (500, 80), "white")
+            render._draw_line(ImageDraw.Draw(new), 0, 500, 40, text, self.font, (0, 0, 0), align)
+            old = Image.new("RGB", (500, 80), "white")
+            ImageDraw.Draw(old).text((x, 40), text, font=self.font, fill=(0, 0, 0), anchor=anchor)
+            diff = int(np.abs(np.array(new, dtype=int) - np.array(old, dtype=int)).max())
+            self.assertEqual(diff, 0, f"{align} 对齐方式被改动了")
+
+    def test_invisible_marks_do_not_take_a_cell(self):
+        """❤️ 的变体选择符、ZWJ 不该各占一格。"""
+        poly = [[0, 0], [200, 0], [200, 400], [0, 400]]
+        style = Style(direction="v", size=30, area=[0, 0, 200, 400], inset=0.0)
+        for text, n in (("❤️心", 2), ("👨\u200d👩心", 3)):
+            info = render.layout(text, poly, style, cfg_mod.DEFAULTS)
+            chars = [c for col in info["cols"] for c in col]
+            self.assertNotIn("\ufe0f", chars)
+            self.assertNotIn("\u200d", chars)
+            self.assertEqual(len(chars), n, f"{text!r} 格子数不对：{info['cols']}")
+
+
 class AddBoxPolygonTest(unittest.TestCase):
     """补框轮廓：矩形、钢笔点集、老套索手绘轨迹都要变成可用的 polygon。"""
 
