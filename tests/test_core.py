@@ -149,6 +149,129 @@ class RenderTest(unittest.TestCase):
         self.assertTrue(info.get("fixed"))
 
 
+class VerticalPunctuationTest(unittest.TestCase):
+    """竖排符号：该转的要转、该压角的压角。
+
+    这些断言直接看渲染出来的像素，不是只看常量表——改坏了画法会当场失败。
+    """
+
+    SIZE = 40
+    AREA = 120
+
+    def setUp(self):
+        self.font_path = cfg_mod.resolve_font("")
+        if not self.font_path:
+            self.skipTest("本机没有可用的中文字体")
+
+    # ---- 工具 ----
+
+    def _render(self, text: str, direction: str):
+        from PIL import Image
+
+        img = Image.new("RGB", (self.AREA, self.AREA), "white")
+        poly = [[0, 0], [self.AREA, 0], [self.AREA, self.AREA], [0, self.AREA]]
+        box = TextBox(id=1, polygon=poly, tgt_text=text)
+        style = Style(direction=direction, size=self.SIZE,
+                      area=[0, 0, self.AREA, self.AREA], inset=0.0)
+        render.draw_text(img, box, style, cfg_mod.DEFAULTS)
+        return img
+
+    def _ink(self, img):
+        import numpy as np
+
+        a = np.array(img.convert("L"))
+        ys, xs = np.where(a < 128)
+        self.assertTrue(len(xs), "什么都没画出来")
+        return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+
+    def _centroid(self, img):
+        import numpy as np
+
+        a = np.array(img.convert("L"))
+        ys, xs = np.where(a < 128)
+        return float(xs.mean()), float(ys.mean())
+
+    # ---- 分类表 ----
+
+    def test_common_symbols_are_marked_for_rotation(self):
+        for ch in "（）()［］[]｛｝{}《》〈〉【】〔〕“”‘’…—―ー～〜＝=／/":
+            self.assertIn(ch, render.VERT_ROTATE, f"{ch} 应该竖排旋转")
+
+    def test_corner_punctuation_is_not_rotated(self):
+        for ch in "、。，．：；":
+            self.assertIn(ch, render.VERT_CORNER, f"{ch} 应该压右上角")
+            self.assertNotIn(ch, render.VERT_ROTATE)
+
+    def test_corner_brackets_stay_upright(self):
+        # 「」『』 本身就是竖排字形，转了反而错
+        for ch in "「」『』﹁﹂﹃﹄":
+            self.assertNotIn(ch, render.VERT_ROTATE, f"{ch} 不该旋转")
+
+    # ---- 像素行为 ----
+
+    def test_rotated_symbol_is_glyph_transpose(self):
+        """没有竖排专用字形的符号：旋转后的墨迹尺寸应等于原字形宽高互换。"""
+        for ch in "〔〕〖〗<>«»":
+            hb = self._ink(self._render(ch, "h"))
+            vb = self._ink(self._render(ch, "v"))
+            hw, hh = hb[2] - hb[0] + 1, hb[3] - hb[1] + 1
+            vw, vh = vb[2] - vb[0] + 1, vb[3] - vb[1] + 1
+            self.assertAlmostEqual(vw, hh, delta=3, msg=f"{ch} 旋转后宽度应等于原高度")
+            self.assertAlmostEqual(vh, hw, delta=3, msg=f"{ch} 旋转后高度应等于原宽度")
+
+    def test_vertical_form_preferred_when_font_has_it(self):
+        """字体里有 ︵︽﹃ 这类竖排字形时，必须直接用它们，而不是转横排字形。"""
+        font = render.get_font(self.font_path, self.SIZE)
+        checked = 0
+        for ch, form in render.VERT_FORM.items():
+            if not render._has_glyph(font, form):
+                continue
+            checked += 1
+            self.assertEqual(self._ink(self._render(ch, "v")), self._ink(self._render(form, "v")),
+                             f"{ch} 应该直接画竖排字形 {form}")
+        self.assertGreater(checked, 0, "本机字体居然一个竖排字形都没有")
+
+    def test_dash_like_symbols_stand_vertical(self):
+        """破折号/长音符/省略号/波浪线：转完必须是高瘦的。"""
+        for ch in "—―ー…～":
+            box = self._ink(self._render(ch, "v"))
+            w, h = box[2] - box[0] + 1, box[3] - box[1] + 1
+            self.assertGreater(h, w * 2, f"{ch} 应该是竖的，实际 {w}x{h}")
+
+    def test_consecutive_dashes_join_into_one_line(self):
+        """「——」不能在两字之间断开。"""
+        import numpy as np
+
+        img = self._render("——", "v")
+        a = np.array(img.convert("L")) < 128
+        cx = self.AREA // 2
+        rows = np.where(a[:, cx - 2:cx + 3].any(axis=1))[0]
+        self.assertTrue(len(rows), "破折号没画出来")
+        longest, start, prev = 1, rows[0], rows[0]
+        for y in rows[1:]:
+            if y - prev > 1:
+                start = y
+            longest = max(longest, y - start + 1)
+            prev = y
+        gap = self.SIZE * 1.12
+        self.assertGreater(longest, gap * 1.8, "两个破折号之间断开了")
+
+    def test_corner_punctuation_sits_top_right(self):
+        cx0 = self.AREA / 2
+        for ch in "、。，":
+            cx, cy = self._centroid(self._render(ch, "v"))
+            self.assertGreater(cx, cx0 + 3, f"{ch} 应该偏右")
+            self.assertLess(cy, cx0 - 3, f"{ch} 应该偏上")
+
+    def test_exclamation_stays_upright_and_centered(self):
+        cx, cy = self._centroid(self._render("！", "v"))
+        self.assertAlmostEqual(cx, self.AREA / 2, delta=3)
+        self.assertAlmostEqual(cy, self.AREA / 2, delta=3)
+        # 正立：高远大于宽
+        box = self._ink(self._render("！", "v"))
+        self.assertGreater(box[3] - box[1], (box[2] - box[0]) * 3)
+
+
 class ConfigTest(unittest.TestCase):
     def test_atomic_write_text(self):
         with tempfile.TemporaryDirectory() as d:

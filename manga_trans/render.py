@@ -20,15 +20,68 @@ from .config import resolve_font
 from .models import Style, TextBox
 
 # 不能出现在行首的标点
-NO_LINE_START = set("、。，．,.!?！？：；:;）)］]｝}」』】〉》”’ー～…‥・")
+NO_LINE_START = set("、。，．,.!?！？：；:;）)］]｝}〕〗〙〛＞>」』】〉》”’ー～…‥・")
 # 不能出现在行尾的标点
-NO_LINE_END = set("（(［[｛{「『【〈《“‘")
+NO_LINE_END = set("（(［[｛{〔〖〘〚＜<「『【〈《“‘")
 
-# 竖排时需要顺时针旋转 90° 的字形：省略号/破折号/波浪线，
-# 不转的话「…」就是三个点横着排，看着像横排
-VERT_ROTATE = set("…‥—―〜～⋯")
-# 竖排时摆在格子右上角的标点（日文竖排惯例）
-VERT_CORNER = set("、。，．,.")
+# ---------------------------------------------------------------- 竖排字形
+#
+# 依据 GB/T 15834—2011《标点符号用法》5.2「竖排文稿标点符号的位置和书写形式」
+# 与日文竖排惯例，符号分三类：
+#
+#   旋转 90°  破折号、省略号、连接号、括号、引号、书名号——形式跟着文字方向走
+#   右上角    句读类（句号、逗号、顿号、分号、冒号）——不旋转
+#   居中      叹号、问号、间隔号等——不旋转
+#
+# 早先只转了「…—～」，括号、引号、书名号全按横排朝向摆着，竖排里一眼假。
+
+# 竖排时顺时针旋转 90° 的符号
+VERT_ROTATE = set(
+    # 破折号 / 连接号 / 各类短横线
+    "—―–‒−‐‑⁃﹣－-⸺⸻"
+    # 日文长音符：竖排里是一条竖线，不转就是一根横杠（漫画里极常见）
+    "ーｰ"
+    # 省略号：不转就是横着三个点，看着像横排
+    "…‥⋯"
+    # 波浪线 / 浪纹线 / 连接号
+    "〜～~∼⁓〰"
+    # 圆括号 / 方括号 / 花括号（全角与半角）
+    "（）()［］[]｛｝{}"
+    # 书名号 / 尖括号 / 六角括号 / 白括号
+    "〈〉<>《》【】〔〕〖〗〘〙〚〛＜＞"
+    # 引号（﹁﹂﹃﹄是竖排专用字形，不在此列，见下）
+    "“”‘’＂\"＇'«»‹›"
+    # 斜线分隔号
+    "／/＼\\"
+    # 关系符：竖排里等号是两条竖线
+    "＝=≠≒≡≤≥"
+)
+
+# 竖排专用字形：字体里有就优先用，比「横排字形转 90°」更像正规竖排标点。
+# ︵︶ 自带竖排里的上下位置，﹃﹄ 是带钩的竖引号；横排引号转出来只剩两个小短横，
+# 远看像等号。字体没有这些码位时自动退回旋转。
+VERT_FORM = {
+    "（": "︵", "(": "︵", "）": "︶", ")": "︶",
+    "《": "︽", "》": "︾",
+    "“": "﹃", "”": "﹄", "‘": "﹁", "’": "﹂",
+    "【": "︗", "】": "︘",
+    "〈": "︿", "〉": "﹀",
+    "［": "﹇", "］": "﹈",
+}
+
+# 竖排时压在格子右上角、不旋转的点类标点（日文竖排惯例）
+VERT_CORNER = set("、。，．,.:;：；")
+
+# 不旋转、但按墨迹居中（这类符号在字面框里偏左，用 mm 锚点会歪）
+VERT_INK_CENTER = set("！？!?")
+
+# 连写时应该接成一条线的符号（——、ーー 这类）
+VERT_DASH = set("—―‒–−‐‑⁃﹣－-⸺⸻ーｰ")
+
+# 旋转后还要沿文字方向拉满整格的符号。
+# 字体里「ー」「～」的墨迹只有半个字宽，竖排时会缩成一小截、字与字之间断开；
+# 拉伸只作用于文字方向，笔画粗细不变，所以看起来仍是一根连续的线/波纹。
+VERT_FULL_SPAN = set("—―﹣－⸺⸻ーｰ〜～~∼〰")
 
 _FONT_CACHE: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
 
@@ -249,33 +302,110 @@ def _char_len(font: ImageFont.FreeTypeFont, s: str) -> float:
 
 # ---------------------------------------------------------------- 绘制
 
-def _ink_center(draw: ImageDraw.ImageDraw, ch: str, cx: float, cy: float,
-                font: ImageFont.FreeTypeFont, color) -> None:
-    """按字形的实际墨迹把字符居中（anchor="mm" 是按字体度量算的，标点会跑偏）。"""
-    try:
-        x0, y0, x1, y1 = font.getbbox(ch)
-    except Exception:
-        draw.text((cx, cy), ch, font=font, fill=color, anchor="mm")
-        return
-    w, h = x1 - x0, y1 - y0
-    if w <= 0 or h <= 0:
-        draw.text((cx, cy), ch, font=font, fill=color, anchor="mm")
-        return
-    draw.text((cx - w / 2.0 - x0, cy - h / 2.0 - y0), ch, font=font, fill=color, anchor="la")
+_TILE_CACHE: dict[tuple[str, int, str], Image.Image | None] = {}
+_MISSING_CACHE: dict[tuple[str, str], bool] = {}
 
 
-def _draw_rotated(img: Image.Image, ch: str, cx: float, cy: float,
-                  font: ImageFont.FreeTypeFont, color) -> None:
-    """把字形顺时针旋转 90° 后贴到画布中心（竖排省略号/破折号用）。"""
-    try:
-        x0, y0, x1, y1 = font.getbbox(ch)
-    except Exception:
+def _glyph_tile(font: ImageFont.FreeTypeFont, ch: str) -> Image.Image | None:
+    """单字按**真实墨迹**裁成小图（L 模式，带缓存）。
+
+    注意：PIL 的 font.getbbox() 返回的是「字面框」——括号、引号、句读这些字形
+    在框里偏在一边（「（」墨迹只有 10px 宽，框却报 40px），拿它算居中会把墨迹
+    甩出半格。所以这里先真画一次，再按像素裁。
+    """
+    key = (getattr(font, "path", ""), font.size, ch)
+    if key in _TILE_CACHE:
+        return _TILE_CACHE[key]
+    n = int(font.size * 1.6) + 8
+    canvas = Image.new("L", (n, n), 0)
+    ImageDraw.Draw(canvas).text((n / 2, n / 2), ch, font=font, fill=255, anchor="mm")
+    box = canvas.getbbox()
+    tile = canvas.crop(box) if box else None
+    # 超大字号下不缓存，免得一张整页图把几百张巨图留在内存里
+    if tile is None or tile.width * tile.height <= 65536:
+        _TILE_CACHE[key] = tile
+    return tile
+
+
+def _paste_tile(img: Image.Image, tile: Image.Image, cx: float, cy: float, color) -> None:
+    rgba = Image.new("RGBA", tile.size, (int(color[0]), int(color[1]), int(color[2]), 0))
+    rgba.putalpha(tile)
+    img.paste(rgba, (int(round(cx - tile.width / 2.0)), int(round(cy - tile.height / 2.0))), rgba)
+
+
+def _paste_ink(img: Image.Image, ch: str, cx: float, cy: float,
+               font: ImageFont.FreeTypeFont, color) -> None:
+    """按墨迹中心摆放（不旋转）。"""
+    tile = _glyph_tile(font, ch)
+    if tile is None:
         return
-    w, h = max(1, x1 - x0), max(1, y1 - y0)
-    tile = Image.new("RGBA", (w + 4, h + 4), (0, 0, 0, 0))
-    ImageDraw.Draw(tile).text((2 - x0, 2 - y0), ch, font=font, fill=color, anchor="la")
+    _paste_tile(img, tile, cx, cy, color)
+
+
+def _paste_rotated(img: Image.Image, ch: str, cx: float, cy: float,
+                   font: ImageFont.FreeTypeFont, color, span: float = 0.0) -> None:
+    """把字形顺时针旋转 90° 后贴到画布中心（竖排破折号/括号/引号等）。
+
+    span > 0 时把旋转后的长度拉到 span（只拉文字方向，不拉笔画粗细）。
+    """
+    tile = _glyph_tile(font, ch)
+    if tile is None:
+        return
     tile = tile.rotate(-90, expand=True)
-    img.paste(tile, (int(cx - tile.width / 2), int(cy - tile.height / 2)), tile)
+    if span and tile.height > 1:
+        tile = tile.resize((tile.width, max(1, int(round(span)))), Image.LANCZOS)
+    _paste_tile(img, tile, cx, cy, color)
+
+
+def _has_glyph(font: ImageFont.FreeTypeFont, ch: str) -> bool:
+    """字体里到底有没有这个字（PIL 不暴露 cmap，只能和 .notdef 比像素）。"""
+    key = (getattr(font, "path", ""), ch)
+    got = _MISSING_CACHE.get(key)
+    if got is None:
+        n = int(font.size * 1.6) + 8
+
+        def draw_once(c: str) -> bytes:
+            im = Image.new("L", (n, n), 0)
+            ImageDraw.Draw(im).text((n / 2, n / 2), c, font=font, fill=255, anchor="mm")
+            return im.tobytes()
+
+        got = draw_once(ch) != draw_once("\ue000")
+        _MISSING_CACHE[key] = got
+    return got
+
+
+def _draw_vertical_form(img: Image.Image, ch: str, cx: float, cy: float,
+                        font: ImageFont.FreeTypeFont, color) -> bool:
+    """能直接画竖排专用字形就画，返回是否成功。
+
+    这些字形自带竖排下的位置（︵ 贴着下一字、︶ 贴着上一字），所以按字面框
+    居中画就行，不能再用墨迹居中去挪它。
+    """
+    form = VERT_FORM.get(ch)
+    if not form or not _has_glyph(font, form):
+        return False
+    ImageDraw.Draw(img).text((cx, cy), form, font=font, fill=color, anchor="mm")
+    return True
+
+
+def _dash_thickness(font: ImageFont.FreeTypeFont, ch: str, size: int) -> float:
+    tile = _glyph_tile(font, ch)
+    if tile is None:
+        return max(1.0, size * 0.055)
+    return float(max(1, tile.height))
+
+
+def _paste_bar(img: Image.Image, cx: float, y0: float, y1: float,
+               thickness: float, color) -> None:
+    """画一根竖直实线（连写的破折号用）。4 倍超采样，边缘和字形一样柔。"""
+    h = max(1.0, y1 - y0)
+    t = max(1.0, thickness)
+    ss = 4
+    w4, h4 = max(2, int(round(t * ss))), max(2, int(round(h * ss)))
+    tile = Image.new("L", (w4 + 2 * ss, h4 + 2 * ss), 0)
+    ImageDraw.Draw(tile).rounded_rectangle([ss, ss, ss + w4, ss + h4], radius=w4 / 2.0, fill=255)
+    tile = tile.resize((tile.width // ss, tile.height // ss), Image.LANCZOS)
+    _paste_tile(img, tile, cx, (y0 + y1) / 2.0, color)
 
 
 def draw_text(img: Image.Image, box: TextBox, style: Style, cfg: dict) -> dict:
@@ -299,14 +429,34 @@ def draw_text(img: Image.Image, box: TextBox, style: Style, cfg: dict) -> dict:
         # 从右往左
         for ci, col in enumerate(cols):
             cx = left + block_w - (ci + 0.5) * gap
-            for ri, ch in enumerate(col):
-                cy = top + (ri + 0.5) * gap
+            i = 0
+            while i < len(col):
+                ch = col[i]
+                cy = top + (i + 0.5) * gap
+                if ch in VERT_DASH:
+                    j = i
+                    while j + 1 < len(col) and col[j + 1] in VERT_DASH:
+                        j += 1
+                    if j > i:
+                        # 「——」「ーー」连写：画一根连续的竖线，别在字缝里断开
+                        _paste_bar(img, cx, top + i * gap, top + (j + 1) * gap,
+                                   _dash_thickness(font, ch, size), color)
+                    else:
+                        _paste_rotated(img, ch, cx, cy, font, color,
+                                       gap if ch in VERT_FULL_SPAN else 0.0)
+                    i = j + 1
+                    continue
                 if ch in VERT_ROTATE:
-                    _draw_rotated(img, ch, cx, cy, font, color)
+                    if not _draw_vertical_form(img, ch, cx, cy, font, color):
+                        _paste_rotated(img, ch, cx, cy, font, color,
+                                       gap if ch in VERT_FULL_SPAN else 0.0)
                 elif ch in VERT_CORNER:
-                    _ink_center(draw, ch, cx + size * 0.24, cy - size * 0.24, font, color)
+                    _paste_ink(img, ch, cx + size * 0.22, cy - size * 0.22, font, color)
+                elif ch in VERT_INK_CENTER:
+                    _paste_ink(img, ch, cx, cy, font, color)
                 else:
                     draw.text((cx, cy), ch, font=font, fill=color, anchor="mm")
+                i += 1
         return {"direction": "v", "size": info["size"], "cols": len(cols),
                 "area": [ax, ay, aw, ah], "lines": len(cols)}
 
