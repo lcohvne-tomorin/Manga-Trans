@@ -1,0 +1,242 @@
+"""核心逻辑回归测试。
+
+标准库 unittest，不联网、不加载 OCR 模型（除样例图检测外都是纯函数）。
+
+跑法：
+    .venv\\Scripts\\python.exe -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from manga_trans import config as cfg_mod
+from manga_trans import models, render, store
+from manga_trans.models import PageDoc, SchemaVersionError, Style, TextBox
+
+
+def _doc() -> PageDoc:
+    box = TextBox(
+        id=3,
+        polygon=[[0, 0], [10, 0], [10, 10], [0, 10]],
+        src_text="おはよう",
+        tgt_text="早上好",
+        style=Style(direction="v", size=24),
+    )
+    return PageDoc(page="p1.jpg", width=100, height=200, lang="ja", boxes=[box], rendered=True)
+
+
+class ModelSchemaTest(unittest.TestCase):
+    def test_roundtrip(self):
+        back = PageDoc.from_dict(json.loads(json.dumps(_doc().to_dict())))
+        self.assertEqual(back.page, "p1.jpg")
+        self.assertEqual(back.boxes[0].tgt_text, "早上好")
+        self.assertEqual(back.boxes[0].polygon[2], [10, 10])
+        self.assertEqual(back.boxes[0].style.direction, "v")
+        self.assertTrue(back.rendered)
+
+    def test_schema_version_written(self):
+        self.assertEqual(_doc().to_dict()["schema_version"], models.SCHEMA_VERSION)
+
+    def test_legacy_doc_without_version_is_v1(self):
+        d = _doc().to_dict()
+        d.pop("schema_version")
+        self.assertEqual(PageDoc.from_dict(d).page, "p1.jpg")
+
+    def test_future_version_rejected(self):
+        d = _doc().to_dict()
+        d["schema_version"] = models.SCHEMA_VERSION + 1
+        with self.assertRaises(SchemaVersionError):
+            PageDoc.from_dict(d)
+
+    def test_style_area_must_be_four_numbers(self):
+        self.assertIsNone(Style.from_dict({"area": [1, 2, 3]}).area)
+        self.assertEqual(Style.from_dict({"area": [1, 2, 3, 4]}).area, [1, 2, 3, 4])
+
+
+class StoreTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.src = Path(self._tmp.name) / "manga"
+        self.src.mkdir()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_save_load_roundtrip(self):
+        store.save_page(self.src, _doc())
+        p = store.page_json(self.src, "p1.jpg")
+        self.assertTrue(p.is_file())
+        self.assertEqual(store.load_page(self.src, "p1.jpg").boxes[0].tgt_text, "早上好")
+
+    def test_save_leaves_no_temp_file(self):
+        store.save_page(self.src, _doc())
+        p = store.page_json(self.src, "p1.jpg")
+        self.assertFalse((p.parent / f".{p.name}.tmp").exists())
+        self.assertEqual(list(p.parent.glob("*.tmp")), [])
+
+    def test_corrupted_json_is_quarantined_not_deleted(self):
+        p = store.page_json(self.src, "p1.jpg")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        broken = '{"page": "p1.jpg", "boxes": ['
+        p.write_text(broken, "utf-8")
+
+        self.assertIsNone(store.load_page(self.src, "p1.jpg"))
+        self.assertFalse(p.exists())
+        bad = list(p.parent.glob("p1.json.bad-*"))
+        self.assertEqual(len(bad), 1)
+        self.assertEqual(bad[0].read_text("utf-8"), broken)
+
+    def test_future_version_is_not_quarantined(self):
+        d = _doc().to_dict()
+        d["schema_version"] = models.SCHEMA_VERSION + 5
+        p = store.page_json(self.src, "p1.jpg")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(d, ensure_ascii=False), "utf-8")
+
+        with self.assertRaises(SchemaVersionError):
+            store.load_page(self.src, "p1.jpg")
+        self.assertTrue(p.is_file(), "新版本数据没坏，不能被隔离或覆盖")
+
+    def test_natural_sort(self):
+        for name in ("10.jpg", "2.jpg", "1.jpg"):
+            (self.src / name).write_bytes(b"x")
+        self.assertEqual([p.name for p in store.list_images(self.src)], ["1.jpg", "2.jpg", "10.jpg"])
+
+    def test_sfx_blacklist(self):
+        self.assertTrue(store.is_sfx("ドキドキ"))
+        self.assertTrue(store.is_sfx("!!!"))
+        self.assertFalse(store.is_sfx("おはようございます"))
+
+
+class RenderTest(unittest.TestCase):
+    def setUp(self):
+        self.font_path = cfg_mod.resolve_font("")
+        if not self.font_path:
+            self.skipTest("本机没有可用的中文字体")
+
+    def test_horizontal_respects_line_start_rules(self):
+        font = render.get_font(self.font_path, 20)
+        lines = render.wrap_horizontal("天气真好，我们出门走走吧。", font, 24)
+        self.assertGreater(len(lines), 1)
+        for ln in lines[1:]:
+            self.assertNotIn(ln[0], render.NO_LINE_START)
+
+    def test_vertical_manual_newline_starts_new_column(self):
+        font = render.get_font(self.font_path, 20)
+        cols = render.wrap_vertical("你真的\n是\n人类吗", font, 200, 20)
+        self.assertEqual(["".join(c) for c in cols], ["你真的", "是", "人类吗"])
+
+    def test_text_area_prefers_tall_rect(self):
+        _, _, w, h = render.text_area([[0, 0], [60, 0], [60, 400], [0, 400]], 0.0)
+        self.assertGreater(h, w * 3, "窄高气泡不该被拆成正方形")
+
+    def test_layout_uses_explicit_size(self):
+        style = Style(size=18, direction="h")
+        info = render.layout("测试一下", [[0, 0], [400, 0], [400, 400], [0, 400]], style, cfg_mod.DEFAULTS)
+        self.assertEqual(info["size"], 18)
+        self.assertTrue(info.get("fixed"))
+
+
+class ConfigTest(unittest.TestCase):
+    def test_atomic_write_text(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "sub" / "a.txt"
+            cfg_mod.atomic_write_text(p, "hello")
+            self.assertEqual(p.read_text("utf-8"), "hello")
+            self.assertFalse((p.parent / ".a.txt.tmp").exists())
+
+    def test_unprotect_rejects_garbage(self):
+        self.assertIsNone(cfg_mod._unprotect_key("not-a-blob"))
+        self.assertIsNone(cfg_mod._unprotect_key(cfg_mod._PROTECT_PREFIX + "AAAA"))
+
+    @unittest.skipUnless(os.name == "nt", "DPAPI 仅 Windows 可用")
+    def test_dpapi_roundtrip(self):
+        blob = cfg_mod._protect_key("sk-test-123456")
+        self.assertIsNotNone(blob, "DPAPI 加密失败")
+        self.assertTrue(blob.startswith(cfg_mod._PROTECT_PREFIX))
+        self.assertEqual(cfg_mod._unprotect_key(blob), "sk-test-123456")
+
+    def test_save_config_keeps_key_on_partial_update(self):
+        with tempfile.TemporaryDirectory() as d:
+            old_path = cfg_mod.CONFIG_PATH
+            cfg_mod.CONFIG_PATH = Path(d) / "config.json"
+            try:
+                cfg_mod.save_config({"api": {"api_key": "sk-test-abcdefgh"}})
+                cfg_mod.save_config({"detect": {"close_gap": 3}})
+                again = cfg_mod.load_config()
+                self.assertEqual(again["api"]["api_key"], "sk-test-abcdefgh")
+                self.assertEqual(again["detect"]["close_gap"], 3)
+                self.assertNotIn("api_key_enc", again["api"])
+            finally:
+                cfg_mod.CONFIG_PATH = old_path
+
+    def test_save_config_does_not_store_masked_field(self):
+        with tempfile.TemporaryDirectory() as d:
+            old_path = cfg_mod.CONFIG_PATH
+            cfg_mod.CONFIG_PATH = Path(d) / "config.json"
+            try:
+                cfg_mod.save_config({"api": {"api_key_masked": "sk-t***efgh"}})
+                raw = json.loads(cfg_mod.CONFIG_PATH.read_text("utf-8"))
+                self.assertNotIn("api_key_masked", raw["api"])
+            finally:
+                cfg_mod.CONFIG_PATH = old_path
+
+
+class OcrKeyLayoutTest(unittest.TestCase):
+    """transformers 4.x / 5.x 的 ViT 键名布局不同，重映射必须按实际情况决定。"""
+
+    class _Fake:
+        def __init__(self, keys):
+            self._keys = list(keys)
+
+        def state_dict(self):
+            return {k: None for k in self._keys}
+
+        def load_state_dict(self, sd, strict=False):
+            want, got = set(self._keys), set(sd)
+            return sorted(want - got), sorted(got - want)
+
+    OLD = "encoder.encoder.layer.0.attention.attention.query.weight"
+    NEW = "encoder.layers.0.attention.q_proj.weight"
+
+    def test_detects_new_layout(self):
+        from manga_trans import ocr
+        self.assertTrue(ocr._wants_split_encoder(self._Fake([self.NEW])))
+        self.assertFalse(ocr._wants_split_encoder(self._Fake([self.OLD])))
+
+    def test_remap_bridges_old_weights_to_new_model(self):
+        from manga_trans import ocr
+        fake = self._Fake([self.NEW])
+        self.assertTrue(ocr._uses_legacy_encoder_keys({self.OLD: 1}))
+        missing, unexpected = fake.load_state_dict(ocr._remap_state_dict({self.OLD: 1}), strict=False)
+        self.assertEqual((missing, unexpected), ([], []))
+
+    def test_unconditional_remap_would_break_old_model(self):
+        from manga_trans import ocr
+        fake = self._Fake([self.OLD])
+        missing, _ = fake.load_state_dict(ocr._remap_state_dict({self.OLD: 1}), strict=False)
+        self.assertTrue(missing, "4.x 布局下无条件重映射必然丢权重——这正是要按布局判断的原因")
+
+
+class DetectSampleTest(unittest.TestCase):
+    @unittest.skipUnless((ROOT / "samples" / "page001.jpg").is_file(), "样例图缺失")
+    def test_sample_page_finds_boxes(self):
+        from manga_trans import detect
+        img = detect.load_image(str(ROOT / "samples" / "page001.jpg"))
+        boxes = detect.detect_page(img, cfg_mod.DEFAULTS["detect"])
+        self.assertGreaterEqual(len(boxes), 1)
+        for b in boxes:
+            self.assertIn(b["kind"], ("bubble", "narration", "free"))
+            self.assertGreaterEqual(len(b["polygon"]), 3)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

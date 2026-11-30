@@ -1,0 +1,535 @@
+"""本地 Web 服务：唯一的用户入口。
+
+所有操作都在 127.0.0.1 上跑，不对外开端口。
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .. import __version__ as APP_VERSION
+from .. import config as cfg_mod
+from .. import detect as det
+from .. import ocr as ocr_mod
+from .. import pipeline
+from .. import render as render_mod
+from .. import store
+from ..models import PageDoc, SchemaVersionError, Style, TextBox
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+STATIC = Path(__file__).resolve().parent / "static"
+
+app = FastAPI(title="Manga-Trans", docs_url=None, redoc_url=None)
+
+
+@app.exception_handler(SchemaVersionError)
+def _schema_too_new(_request, exc: SchemaVersionError):
+    """数据比程序新：明确拒绝，绝不按旧格式猜着读、更不能覆盖。"""
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+# ---------------------------------------------------------------- 任务状态
+
+JOB: dict[str, Any] = {
+    "running": False,
+    "cancelled": False,
+    "stage": "",
+    "done": 0,
+    "total": 0,
+    "message": "",
+    "error": "",
+    "started_at": 0.0,
+    "log": [],
+    "warnings": [],
+}
+_JOB_LOCK = threading.Lock()
+# 协作式取消：任务线程每页开头看一次，命令式 kill 在 Python 里没有安全做法
+_STOP = threading.Event()
+
+
+def _job_is_running() -> bool:
+    with _JOB_LOCK:
+        return bool(JOB["running"])
+
+
+def _assert_idle(action: str) -> None:
+    """批量任务在跑时拒绝写操作。
+
+    任务线程正在逐页 store.save_page()，前端再往同一份 JSON 写就是后写覆盖先写，
+    谁的成果消失全看时序。宁可报错，也不静默丢数据。
+    """
+    if _job_is_running():
+        raise HTTPException(
+            409,
+            f"批量任务运行中，暂时不能{action}。等任务结束，或点进度胶囊里的「取消任务」。",
+        )
+
+
+def _progress(stage: str, done: int, total: int, msg: str) -> None:
+    with _JOB_LOCK:
+        JOB.update(stage=stage, done=done, total=total, message=msg)
+        JOB["log"].append(f"[{stage}] {msg}")
+        if len(JOB["log"]) > 300:
+            JOB["log"] = JOB["log"][-300:]
+
+
+# ---------------------------------------------------------------- 请求体
+
+class OpenReq(BaseModel):
+    dir: str
+
+
+class PageReq(BaseModel):
+    dir: str
+    name: str
+
+
+class SaveReq(BaseModel):
+    dir: str
+    doc: dict
+
+
+class RunReq(BaseModel):
+    dir: str
+    pages: list[str] | None = None
+    mode: str = "full"          # full / ocr / translate / render
+    force: bool = False
+
+
+class OcrReq(BaseModel):
+    dir: str
+    name: str
+    box_id: int
+
+
+class AddBoxReq(BaseModel):
+    dir: str
+    name: str
+    x: int
+    y: int
+    w: int
+    h: int
+
+
+class ConfigReq(BaseModel):
+    config: dict
+
+
+class PickReq(BaseModel):
+    title: str = "选择漫画图片目录"
+    initial: str = ""
+
+
+# ---------------------------------------------------------------- 目录浏览
+
+@app.post("/api/pick-folder")
+def pick_folder(req: PickReq):
+    """弹出 Windows 原生文件夹选择框。会一直等到用户选完或取消。
+
+    对话框跑在服务端进程里，所以只有本机开着界面时才有效——这正是它的用途。
+    """
+    from ..winpicker import pick_folder as _pick
+
+    try:
+        path = _pick(req.title, req.initial or str(Path.home()))
+    except Exception as e:
+        raise HTTPException(501, f"系统对话框不可用：{e}")
+    return {"path": path or "", "cancelled": not path}
+
+
+@app.get("/api/drives")
+def drives():
+    out = []
+    if os.name == "nt":
+        import string
+
+        for d in string.ascii_uppercase:
+            p = f"{d}:\\"
+            if os.path.exists(p):
+                out.append({"name": p, "path": p})
+    else:
+        out.append({"name": "/", "path": "/"})
+    return {"drives": out, "home": str(Path.home())}
+
+
+@app.get("/api/list")
+def list_dir(path: str = Query("")):
+    if not path:
+        base = Path.home()
+    else:
+        base = Path(path)
+    if not base.exists() or not base.is_dir():
+        raise HTTPException(400, f"目录不存在：{path}")
+
+    dirs = []
+    try:
+        for p in sorted(base.iterdir(), key=lambda x: x.name.lower()):
+            if p.is_dir() and not p.name.startswith("."):
+                try:
+                    n_imgs = sum(1 for f in p.iterdir() if f.suffix.lower() in store.IMAGE_EXTS)
+                except Exception:
+                    n_imgs = 0
+                dirs.append({"name": p.name, "path": str(p), "images": n_imgs})
+    except PermissionError:
+        pass
+
+    images = []
+    try:
+        for p in store.list_images(base):
+            images.append({"name": p.name, "size": p.stat().st_size})
+    except Exception:
+        pass
+
+    parent = str(base.parent) if base.parent != base else ""
+    return {"path": str(base), "parent": parent, "dirs": dirs, "images": images}
+
+
+@app.post("/api/open")
+def open_dir(req: OpenReq):
+    src = Path(req.dir)
+    if not src.is_dir():
+        raise HTTPException(400, "目录不存在")
+    pages = []
+    errors: list[str] = []
+    for img in store.list_images(src):
+        try:
+            doc = store.load_page(src, img.name)
+        except Exception as e:
+            # 单页数据异常不该让整个目录打不开，记下来交给界面提示
+            errors.append(f"{img.name}：{e}")
+            pages.append({"name": img.name, "has_doc": False, "rendered": False,
+                          "boxes": 0, "translated": 0, "lang": "", "version": 0,
+                          "error": str(e)})
+            continue
+        out_file = store.output_path(src, img.name)
+        pages.append({
+            "name": img.name,
+            "has_doc": doc is not None,
+            "rendered": out_file.is_file() and (doc.rendered if doc else False),
+            "boxes": len(doc.boxes) if doc else 0,
+            "translated": sum(1 for b in doc.boxes if b.tgt_text) if doc else 0,
+            "lang": doc.lang if doc else "",
+            "version": int(out_file.stat().st_mtime) if out_file.is_file() else 0,
+        })
+    return {
+        "dir": str(src),
+        "out_dir": str(store.project_dir(src)),
+        "pages": pages,
+        "warnings": errors,
+    }
+
+
+# ---------------------------------------------------------------- 单页
+
+@app.get("/api/page")
+def get_page(dir: str, name: str, prepare: int = 0):
+    src = Path(dir)
+    doc = store.load_page(src, name)
+    if doc is None and _job_is_running():
+        raise HTTPException(409, "批量任务运行中，这一页还没初始化，等任务结束再打开。")
+    if doc is None or prepare:
+        doc = pipeline.prepare_page(src, name, cfg_mod.load_config(), force_detect=bool(prepare and doc))
+    if doc is None:
+        raise HTTPException(404, "页面不存在")
+    return _doc_payload(src, doc)
+
+
+def _doc_payload(src: Path, doc: PageDoc) -> dict:
+    out = store.output_path(src, doc.page)
+    # 顺手算一遍每个框的实际字号（只算不画，很快），
+    # 这样界面在「自动」模式下也能显示真实数值，方便抄到别的框。
+    cfg = cfg_mod.load_config()
+    for b in doc.boxes:
+        if not (b.tgt_text or "").strip():
+            b.fit_size = 0
+            continue
+        try:
+            b.fit_size = int(render_mod.layout(b.tgt_text, b.polygon, b.style, cfg)["size"])
+        except Exception:
+            pass
+    return {
+        "doc": doc.to_dict(),
+        "areas": {str(b.id): list(render_mod.area_for(b.style, b.polygon, cfg)) for b in doc.boxes},
+        "out_exists": out.is_file(),
+        "version": int(out.stat().st_mtime) if out.is_file() else 0,
+        "fonts": [f["name"] for f in cfg_mod.discover_fonts()],
+    }
+
+
+@app.post("/api/page/save")
+def save_page(req: SaveReq):
+    _assert_idle("保存页面")
+    src = Path(req.dir)
+    doc = PageDoc.from_dict(req.doc)
+    store.save_page(src, doc)
+    return {"ok": True, "version": time.time()}
+
+
+@app.post("/api/page/render")
+def render_page(req: PageReq):
+    _assert_idle("渲染页面")
+    src = Path(req.dir)
+    doc = store.load_page(src, req.name)
+    if doc is None:
+        raise HTTPException(404, "还没有这一页的数据，请先识别")
+    try:
+        cfg = cfg_mod.load_config()
+        path = pipeline.render_doc(src, doc, cfg)
+    except Exception as e:
+        raise HTTPException(500, f"渲染失败：{e}")
+    return {"ok": True, "out": str(path), "version": int(path.stat().st_mtime),
+            "rendered": bool(doc.rendered),
+            "sizes": {str(b.id): int(b.fit_size) for b in doc.boxes},
+            "areas": {str(b.id): list(render_mod.area_for(b.style, b.polygon, cfg)) for b in doc.boxes}}
+
+
+@app.post("/api/page/detect")
+def redetect(req: PageReq):
+    _assert_idle("重新识别")
+    src = Path(req.dir)
+    try:
+        doc = pipeline.prepare_page(src, req.name, cfg_mod.load_config(), force_detect=True)
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(500, f"识别失败：{e}")
+    return _doc_payload(src, doc)
+
+
+@app.post("/api/page/ocr")
+def reocr(req: OcrReq):
+    src = Path(req.dir)
+    doc = store.load_page(src, req.name)
+    if doc is None:
+        raise HTTPException(404, "页面未初始化")
+    box = doc.box(req.box_id)
+    if box is None:
+        raise HTTPException(404, "框不存在")
+    img = det.load_image(str(src / req.name))
+    engine = ocr_mod.get_engine(doc.lang or "ja")
+    try:
+        crop = ocr_mod.crop_text_region(img, box.polygon)
+        text = engine.recognize(crop)
+    except Exception as e:
+        raise HTTPException(500, str(e))
+    return {"text": text}
+
+
+@app.post("/api/page/addbox")
+def add_box(req: AddBoxReq):
+    _assert_idle("补框")
+    src = Path(req.dir)
+    doc = store.load_page(src, req.name)
+    if doc is None:
+        raise HTTPException(404, "页面未初始化")
+    cfg = cfg_mod.load_config()
+    rcfg = cfg.get("render", {})
+    poly = [[req.x, req.y], [req.x + req.w, req.y], [req.x + req.w, req.y + req.h], [req.x, req.y + req.h]]
+    direction = "v" if (rcfg.get("direction") == "v" and req.h > req.w * 1.2) else "h"
+    box = TextBox(
+        id=doc.next_id(),
+        polygon=poly,
+        kind="bubble",
+        enabled=True,
+        style=Style(
+            direction=direction,
+            line_spacing=float(rcfg.get("line_spacing", 1.12)),
+            inset=float(rcfg.get("inset", 0.10)),
+        ),
+    )
+    img = det.load_image(str(src / req.name))
+    try:
+        crop = ocr_mod.crop_text_region(img, poly)
+        box.src_text = ocr_mod.get_engine(doc.lang or "ja").recognize(crop).strip()
+        if box.src_text:
+            box.status = "ocr"
+    except Exception:
+        box.src_text = ""
+    doc.boxes.append(box)
+    store.save_page(src, doc)
+    payload = _doc_payload(src, doc)
+    payload["ok"] = True
+    payload["box"] = box.to_dict()
+    return payload
+
+
+# ---------------------------------------------------------------- 批量任务
+
+@app.post("/api/run")
+def run(req: RunReq):
+    with _JOB_LOCK:
+        if JOB["running"]:
+            raise HTTPException(409, "已有任务在跑")
+        _STOP.clear()
+        JOB.update(running=True, cancelled=False, stage="准备", done=0, total=0, message="", error="",
+                   started_at=time.time(), log=[], warnings=[])
+    t = threading.Thread(target=_run_job, args=(req,), daemon=True)
+    t.start()
+    return {"ok": True}
+
+
+@app.post("/api/job/cancel")
+def cancel_job():
+    """协作式取消：只置标志位，任务线程在页与页、批与批之间自己收手。
+
+    已处理完的页面照常留在磁盘上，不回滚——回滚反而会丢掉已经花掉的翻译。
+    """
+    with _JOB_LOCK:
+        if not JOB["running"]:
+            return {"ok": False, "message": "当前没有任务在跑"}
+        _STOP.set()
+        JOB.update(stage="取消中", message="正在停止，已完成的页会保留")
+    return {"ok": True}
+
+
+class _Cancelled(RuntimeError):
+    """任务线程自己抛，用来在安全的边界（页与页、批与批之间）退出。"""
+
+
+def _check_stop() -> None:
+    if _STOP.is_set():
+        raise _Cancelled()
+
+
+def _run_job(req: RunReq) -> None:
+    src = Path(req.dir)
+    cfg = cfg_mod.load_config()
+    try:
+        imgs = store.list_images(src)
+        if req.pages:
+            want = set(req.pages)
+            imgs = [p for p in imgs if p.name in want]
+        total = len(imgs)
+        if not total:
+            raise RuntimeError("目录里没有图片")
+
+        docs: list[PageDoc] = []
+        if req.mode in ("full", "ocr"):
+            for i, p in enumerate(imgs, 1):
+                _check_stop()
+                _progress("识别", i, total, f"{p.name} 检测+识别中")
+                doc = pipeline.prepare_page(src, p.name, cfg, force_detect=req.force)
+                docs.append(doc)
+            _progress("识别", total, total, f"完成 {total} 页")
+            _check_stop()
+
+        if req.mode in ("full", "translate"):
+            docs = [store.load_page(src, p.name) for p in imgs]
+            docs = [d for d in docs if d is not None]
+            if not docs:
+                raise RuntimeError("没有可翻译的页，请先识别")
+            n = sum(len(d.pending()) for d in docs)
+            _progress("翻译", 0, n, f"共 {n} 条对白待翻译")
+            try:
+                _, warns, gl = pipeline.translate_docs(src, docs, cfg, should_stop=_STOP.is_set)
+                _progress("翻译", n, n, f"完成，术语 {len(gl)} 条")
+                for w in warns:
+                    _progress("翻译", n, n, w)
+            except Exception as e:
+                # 翻译失败不影响已完成的识别，也不挡住后面的嵌字
+                with _JOB_LOCK:
+                    JOB["warnings"].append(f"翻译失败：{e}")
+                _progress("翻译", n, n, f"失败：{e}")
+            _check_stop()
+
+        if req.mode in ("full", "render"):
+            if not docs:
+                docs = [store.load_page(src, p.name) for p in imgs]
+                docs = [d for d in docs if d is not None]
+            for i, doc in enumerate(docs, 1):
+                _check_stop()
+                has_text = any(b.enabled and (b.tgt_text or "").strip() for b in doc.boxes)
+                _progress("嵌字", i, len(docs),
+                          f"{doc.page} " + ("渲染中" if has_text else "无译文，原样输出"))
+                pipeline.render_doc(src, doc, cfg)
+            # 没有页面数据的图（没检测过）也补一份原图，保证输出目录不缺页
+            filled = 0
+            for p in imgs:
+                _check_stop()
+                if not store.output_path(src, p.name).is_file():
+                    store.copy_original(src, p.name)
+                    filled += 1
+            msg = "全部完成" + (f"，另补入 {filled} 页原图" if filled else "")
+            _progress("嵌字", len(docs), len(docs), msg)
+
+        with _JOB_LOCK:
+            msg = "任务完成" if not JOB["warnings"] else "完成，但有问题"
+            JOB.update(running=False, stage="完成", message=msg)
+    except _Cancelled:
+        _progress("取消", 0, 0, "任务已取消，已完成的页保留在输出目录")
+        with _JOB_LOCK:
+            JOB.update(running=False, cancelled=True, stage="已取消", message="任务已取消")
+    except Exception as e:
+        traceback.print_exc()
+        with _JOB_LOCK:
+            JOB.update(running=False, error=str(e), message="任务失败")
+
+
+@app.get("/api/job")
+def job():
+    with _JOB_LOCK:
+        return dict(JOB)
+
+
+# ---------------------------------------------------------------- 配置 / 字体 / 图片
+
+@app.get("/api/config")
+def get_config():
+    cfg = cfg_mod.load_config()
+    key = cfg["api"].get("api_key", "")
+    cfg["api"]["api_key_masked"] = (key[:4] + "***" + key[-4:]) if len(key) > 8 else ("***" if key else "")
+    return cfg
+
+
+@app.post("/api/config")
+def set_config(req: ConfigReq):
+    cfg = cfg_mod.save_config(req.config)
+    key = cfg["api"].get("api_key", "")
+    cfg["api"]["api_key_masked"] = (key[:4] + "***" + key[-4:]) if len(key) > 8 else ("***" if key else "")
+    return cfg
+
+
+@app.get("/api/fonts")
+def fonts():
+    return {"fonts": cfg_mod.discover_fonts()}
+
+
+@app.get("/api/img")
+def image(dir: str, name: str, kind: str = "orig", v: int = 0):
+    src = Path(dir)
+    if kind == "out":
+        p = store.output_path(src, name)
+    else:
+        p = src / name
+    if not p.is_file():
+        raise HTTPException(404, "图片不存在")
+    return FileResponse(str(p), headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/health")
+def health():
+    cfg = cfg_mod.load_config()
+    return {
+        "version": APP_VERSION,
+        "ocr": ocr_mod.engine_status(),
+        "fonts": len(cfg_mod.discover_fonts()),
+        "api_configured": bool(cfg["api"].get("api_key")),
+        "model": cfg["api"].get("model"),
+        "base_url": cfg["api"].get("base_url"),
+    }
+
+
+@app.get("/")
+def index():
+    return FileResponse(str(STATIC / "index.html"))
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")

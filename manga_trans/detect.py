@@ -1,0 +1,331 @@
+"""文字区域检测：纯 OpenCV，无模型、离线可用。
+
+思路是「封闭白区」：
+  1. 把深色笔画二值化（描边、文字、线条）。
+  2. 轻微膨胀，闭合气泡描边的细小缺口。
+  3. 从页面四边泛洪，标出「外部白」（页面背景、画格之间的留白）。
+  4. 剩下的白区就是被线条围起来的气泡内部 / 旁白框。
+  5. 再用「区域内暗像素占比」确认里面确实有字，排除纯装饰白块。
+
+这套方法对标准对话气泡和矩形旁白框非常稳，对压在画面上、没有封闭轮廓的
+手写拟声词无能为力——那部分交给自由文字扫描（只作建议框，默认不处理）。
+"""
+from __future__ import annotations
+
+import math
+
+import cv2
+import numpy as np
+
+STROKE_DARK = 128
+
+
+def _region_polygon(mask: np.ndarray) -> tuple[list[list[int]], np.ndarray | None]:
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return [], None
+    c = max(cnts, key=cv2.contourArea)
+    peri = cv2.arcLength(c, True)
+    approx = cv2.approxPolyDP(c, max(1.5, 0.012 * peri), True)
+    pts = [[int(p[0][0]), int(p[0][1])] for p in approx]
+    if len(pts) < 3:
+        x, y, w, h = cv2.boundingRect(c)
+        pts = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+    return pts, c
+
+
+def _poly_bbox(pts: list[list[int]]) -> tuple[int, int, int, int]:
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return int(min(xs)), int(min(ys)), int(max(xs) - min(xs)), int(max(ys) - min(ys))
+
+
+def _iou(a: list[list[int]], b: list[list[int]]) -> float:
+    ax, ay, aw, ah = _poly_bbox(a)
+    bx, by, bw, bh = _poly_bbox(b)
+    x1, y1 = max(ax, bx), max(ay, by)
+    x2, y2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    if x2 <= x1 or y2 <= y1:
+        return 0.0
+    inter = (x2 - x1) * (y2 - y1)
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _covered(poly: list[list[int]], existing: list[dict]) -> bool:
+    """自由文字块是否已经落在某个气泡框里（是的话就不该重复提）。"""
+    x, y, w, h = _poly_bbox(poly)
+    cx, cy = x + w // 2, y + h // 2
+    for e in existing:
+        if _iou(poly, e["polygon"]) > 0.25:
+            return True
+        pts = np.array(e["polygon"], dtype=np.int32)
+        if cv2.pointPolygonTest(pts, (float(cx), float(cy)), False) >= 0:
+            return True
+    return False
+
+
+def _enclosed_by_main_network(sel: np.ndarray, x0: int, y0: int, dark: np.ndarray,
+                              lab_dark: np.ndarray, st_dark: np.ndarray,
+                              w: int, h: int, cfg: dict) -> bool:
+    """判断包住该区域的线是否属于「横跨大半页的主线网」。
+
+    气泡的描边是独立的一圈；人物轮廓/衣褶的线则连成一整张网。
+    只在这张网的长宽都接近整页时才判为画面（阈值放得很宽，避免误伤真气泡）。
+    """
+    span = float(cfg.get("max_network_span", 0.70))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    m = sel.astype(np.uint8)
+    ring = cv2.dilate(m, k) - m
+    bh, bw = m.shape[:2]
+    sub_dark = dark[y0:y0 + bh, x0:x0 + bw]
+    sub_lab = lab_dark[y0:y0 + bh, x0:x0 + bw]
+    ys, xs = np.where((ring > 0) & (sub_dark > 0))
+    if len(xs) < 20:
+        return False
+    ids = sub_lab[ys, xs]
+    ids = ids[ids > 0]
+    if len(ids) == 0:
+        return False
+    dom = int(np.bincount(ids).argmax())
+    if dom >= len(st_dark):
+        return False
+    _, _, bw2, bh2 = (int(v) for v in st_dark[dom][:4])
+    return bw2 > w * span and bh2 > h * span
+
+
+def detect_page(img_rgb: np.ndarray, cfg: dict) -> list[dict]:
+    """返回候选文字区域列表（未翻译的原始框）。"""
+    h, w = img_rgb.shape[:2]
+    page_area = float(h * w)
+    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+
+    # 1) 深色笔画
+    _, dark = cv2.threshold(gray, STROKE_DARK, 255, cv2.THRESH_BINARY_INV)
+    # 2) 闭缺口
+    gap = max(0, int(cfg.get("close_gap", 2)))
+    if gap:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (gap * 2 + 1, gap * 2 + 1))
+        dark_closed = cv2.dilate(dark, k, iterations=1)
+    else:
+        dark_closed = dark
+
+    # 3) 泛洪找出外部白
+    free = cv2.bitwise_not(dark_closed)
+    flood = free.copy()
+    mask = np.zeros((h + 2, w + 2), np.uint8)
+    for seed in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]:
+        if flood[seed[1], seed[0]] == 255:
+            cv2.floodFill(flood, mask, seed, 128)
+    outside = (flood == 128) | (flood == 0)
+    enclosed = np.where(free == 255, np.where(outside, 0, 255), 0).astype(np.uint8)
+
+    # 4) 连通域筛选
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((enclosed > 0).astype(np.uint8), 8)
+    # 全页深色笔画的连通域：用来判断「包住这块白区的线」是不是主线网
+    n_dark, lab_dark, st_dark, _ = cv2.connectedComponentsWithStats((dark > 0).astype(np.uint8), 8)
+    cands: list[dict] = []
+    min_r = float(cfg.get("min_area_ratio", 0.0006))
+    max_r = float(cfg.get("max_area_ratio", 0.25))
+    min_luma = float(cfg.get("min_luma", 165))
+    min_tr = float(cfg.get("min_text_ratio", 0.004))
+    max_tr = float(cfg.get("max_text_ratio", 0.55))
+    min_fill = float(cfg.get("min_fill", 0.50))
+    min_circ = float(cfg.get("min_circularity", 0.60))
+    min_charlike = int(cfg.get("min_charlike", 2))
+    max_line_ink = float(cfg.get("max_line_ink", 0.35))
+
+    for i in range(1, n):
+        x, y, bw, bh, area = (int(v) for v in stats[i])
+        if bw < 28 or bh < 24:
+            continue
+        ratio = area / page_area
+        if ratio < min_r or ratio > max_r:
+            continue
+        fill_ratio = area / float(bw * bh)
+        if fill_ratio < min_fill:      # 网点铺满的画格会碎成 fill≈0.3 的碎块
+            continue
+
+        sub = gray[y:y + bh, x:x + bw]
+        lab = labels[y:y + bh, x:x + bw] == i
+        if lab.sum() < 50:
+            continue
+
+        # 文字外接框（暗像素）—— 注意：白域本身不含文字笔画，
+        # 所以必须用「填实后的多边形」当选区，不能拿白域标签当选区。
+        full = np.zeros((h, w), np.uint8)
+        full[y:y + bh, x:x + bw] = lab.astype(np.uint8)
+        poly, contour = _region_polygon(full)
+        if len(poly) < 3 or contour is None:
+            continue
+
+        # 圆度 4πA/P²：气泡是闭合的圆润曲线（≈0.8），人物轮廓围出来的白区
+        # 边界又长又绕（≈0.3）。这一项是区分「气泡」和「线稿缝隙」的关键。
+        c_area = float(cv2.contourArea(contour))
+        c_peri = float(cv2.arcLength(contour, True))
+        circ = (4.0 * math.pi * c_area / (c_peri * c_peri)) if c_peri > 1 else 0.0
+
+        region = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(region, [np.array(poly, dtype=np.int32)], 1)
+        sel = region[y:y + bh, x:x + bw] > 0
+        if sel.sum() < 50:
+            continue
+
+        luma = float(sub[sel].mean())
+        if luma < min_luma:
+            continue
+
+        dark_in = (sub < STROKE_DARK) & sel
+        text_ratio = float(dark_in.sum()) / float(sel.sum())
+        if text_ratio < min_tr or text_ratio > max_tr:
+            continue
+
+        ys_, xs_ = np.where(dark_in)
+        if len(xs_) < 8:
+            continue
+        tx0, tx1 = int(xs_.min()) + x, int(xs_.max()) + x
+        ty0, ty1 = int(ys_.min()) + y, int(ys_.max()) + y
+        tw, th = tx1 - tx0, ty1 - ty0
+        if tw < 10 or th < 10:
+            continue
+
+        # 笔画 vs 网点：文字笔画的连通块明显更大，网点则是成千上万个 2~4 像素小点。
+        nn, _, ss, _ = cv2.connectedComponentsWithStats(dark_in.astype(np.uint8), 8)
+        sizes_all = [int(ss[k][4]) for k in range(1, nn) if ss[k][4] >= 3]
+        if not sizes_all:
+            continue
+        mean_stroke = float(np.mean(sizes_all))
+        if mean_stroke < float(cfg.get("min_stroke_area", 15)) or len(sizes_all) > int(cfg.get("max_strokes", 400)):
+            continue
+
+        # 字块 vs 长线条：真文字是一堆大小相近的小连通块；线稿是被切开的长曲线。
+        sizes = [int(ss[k][4]) for k in range(1, nn) if ss[k][4] >= 8]
+        charlike = sum(1 for s in sizes if 15 <= s <= 900)
+        total_ink = sum(sizes) or 1
+        line_ink = sum(s for s in sizes if s > 900) / total_ink
+        if line_ink > max_line_ink:
+            continue
+        if charlike < min_charlike:
+            continue
+
+        # 形状：圆润的闭合气泡，或填得很满的矩形旁白框；其余算画面缝隙
+        # 注意这里用轮廓面积算填充率——标签面积不含边界像素，会把矩形算成 0.93
+        fill_c = c_area / float(bw * bh) if bw * bh else 0.0
+        rect_like = fill_c >= 0.93 and ratio <= 0.12
+        if not rect_like and circ < min_circ:
+            continue
+
+        # 包住这块白区的线，如果属于横跨大半页的主线网，那就是画的一部分
+        if _enclosed_by_main_network(sel, x, y, dark, lab_dark, st_dark, w, h, cfg):
+            continue
+
+        kind = _classify(area, bw, bh, tw, th)
+        cands.append({
+            "polygon": poly,
+            "rect": [int(x), int(y), int(bw), int(bh)],
+            "text_rect": [tx0, ty0, tw, th],
+            "kind": kind,
+            "vertical_hint": th > tw * 1.5,
+        })
+
+    # 5) 去重（小框被大框包含的情况）
+    cands.sort(key=lambda c: c["rect"][2] * c["rect"][3], reverse=True)
+    kept: list[dict] = []
+    for c in cands:
+        if all(_iou(c["polygon"], k["polygon"]) < 0.55 for k in kept):
+            kept.append(c)
+
+    if cfg.get("free_text", True):
+        kept.extend(_detect_free_text(img_rgb, dark, kept, cfg))
+
+    kept.sort(key=lambda c: (c["rect"][1] // 40, c["rect"][0]))
+    return kept
+
+
+def _classify(area: int, bw: int, bh: int, tw: int, th: int) -> str:
+    fill = area / float(bw * bh)
+    # 近乎实心矩形 → 旁白框
+    if fill > 0.82 and 0.35 < bw / float(bh) < 6.0:
+        return "narration"
+    return "bubble"
+
+
+def _detect_free_text(img_rgb: np.ndarray, dark: np.ndarray, existing: list[dict], cfg: dict) -> list[dict]:
+    """找没有封闭气泡的孤立文字团（拟声词、框外旁白）。
+
+    只作为「建议框」返回，调用方应把它们标记为 enabled=False。
+    """
+    h, w = img_rgb.shape[:2]
+    page_area = float(h * w)
+    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((dark > 0).astype(np.uint8), 8)
+    strokes = np.zeros((h, w), np.uint8)
+    for i in range(1, n):
+        x, y, bw, bh, area = (int(v) for v in stats[i])
+        if area < 6 or area > 2500:
+            continue
+        if bw > 90 or bh > 90:
+            continue
+        strokes[y:y + bh, x:x + bw] |= (labels[y:y + bh, x:x + bw] == i).astype(np.uint8)
+
+    # 把字块黏成团
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    joined = cv2.dilate(strokes, k, iterations=2)
+    n2, lab2, st2, _ = cv2.connectedComponentsWithStats(joined, 8)
+
+    out: list[dict] = []
+    max_n = int(cfg.get("free_text_max", 10))
+    for i in range(1, n2):
+        x, y, bw, bh, area = (int(v) for v in st2[i])
+        if bw < 26 or bh < 26:
+            continue
+        ratio = (bw * bh) / page_area
+        if ratio < 0.0008 or ratio > 0.05:
+            continue
+        if bw > w * 0.75 or bh > h * 0.55:
+            continue
+
+        block = strokes[y:y + bh, x:x + bw]
+        ink = float(block.sum()) / float(bw * bh)
+        if ink < 0.06 or ink > 0.45:
+            continue
+
+        # 周围要够亮，否则是在画面上
+        ring = 8
+        x0, y0 = max(0, x - ring), max(0, y - ring)
+        x1, y1 = min(w, x + bw + ring), min(h, y + bh + ring)
+        patch = gray[y0:y1, x0:x1]
+        border = np.concatenate([patch[0, :], patch[-1, :], patch[:, 0], patch[:, -1]])
+        if float(border.mean()) < 150:
+            continue
+
+        poly = [[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]]
+        if _covered(poly, existing):
+            continue
+        out.append({
+            "polygon": poly,
+            "rect": [int(x), int(y), int(bw), int(bh)],
+            "text_rect": [int(x), int(y), int(bw), int(bh)],
+            "kind": "free",
+            "vertical_hint": bh > bw * 1.3,
+        })
+        if len(out) >= max_n:
+            break
+    return out
+
+
+def load_image(path: str) -> np.ndarray:
+    """读图并统一成 RGB。支持中文路径、带透明通道的 PNG。"""
+    import io
+
+    from PIL import Image
+
+    with open(path, "rb") as f:
+        raw = f.read()
+    img = Image.open(io.BytesIO(raw))
+    if img.mode in ("RGBA", "LA", "P"):
+        img = img.convert("RGBA")
+        bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
+        img = Image.alpha_composite(bg, img)
+    return np.array(img.convert("RGB"))

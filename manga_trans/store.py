@@ -1,0 +1,195 @@
+"""项目存储：页面 JSON 读写、拟声词黑名单、目录扫描。
+
+输出目录约定：<源目录>_zh/
+  ├─ p001.jpg           渲染结果
+  └─ .mangatrans/
+       ├─ project.json
+       └─ pages/p001.json   ← 中间产物，可手改、可重跑
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .config import BLACKLIST_PATH, DATA_DIR, atomic_write_text
+from .models import PageDoc, SchemaVersionError
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
+DEFAULT_BLACKLIST = {
+    "exact": [
+        "ドキドキ", "ドキッ", "ドドド", "ドドドド", "ゴゴゴ", "ゴゴゴゴ", "ズズズ", "ザワザワ",
+        "バキッ", "バキバキ", "ガキッ", "グキッ", "ゴキッ", "バン", "バンッ", "ドン", "ドンッ",
+        "ガシャン", "ガシャーン", "ガラガラ", "ガチャ", "ピシャッ", "バシャッ", "ザーッ",
+        "シュッ", "シュン", "ヒュン", "ビュン", "ビシッ", "ピシッ", "パキッ", "メキッ",
+        "ズバッ", "ズバズバ", "スパッ", "ギャー", "うわあ", "あああ", "はぁ", "はあ",
+        "ふぅ", "ふう", "ちっ", "チッ", "ふん", "フン", "ん？", "え？",
+        "BOOM", "BANG", "BAM", "THUD", "CRASH", "SLAM", "WHAM", "KRAK", "SNAP", "RUMBLE",
+        "GASP", "SIGH", "HUH", "EH", "?!", "!?", "...",
+    ],
+    "pattern": [
+        r"^[・…‥\-―ー~〜]{2,}$",
+        r"^(.)\1{2,}$",
+        r"^[!?！？。、…]{1,6}$",
+    ],
+}
+
+_BL_CACHE: dict[str, Any] | None = None
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[\s\u3000]+", "", text or "")
+
+
+def load_blacklist() -> dict[str, Any]:
+    global _BL_CACHE
+    if _BL_CACHE is not None:
+        return _BL_CACHE
+    data = DEFAULT_BLACKLIST
+    if BLACKLIST_PATH.is_file():
+        try:
+            loaded = yaml.safe_load(BLACKLIST_PATH.read_text("utf-8")) or {}
+            if isinstance(loaded, dict):
+                data = {
+                    "exact": list(loaded.get("exact") or []) + DEFAULT_BLACKLIST["exact"],
+                    "pattern": list(loaded.get("pattern") or []) + DEFAULT_BLACKLIST["pattern"],
+                }
+        except Exception:
+            pass
+    _BL_CACHE = {
+        "exact": {_norm(t) for t in data["exact"]},
+        "pattern": [re.compile(p) for p in data["pattern"]],
+    }
+    return _BL_CACHE
+
+
+def is_sfx(text: str) -> bool:
+    """判断这段文字是不是拟声词（命中即不翻译、保留原图）。"""
+    t = _norm(text)
+    if not t:
+        return False
+    bl = load_blacklist()
+    if t in bl["exact"]:
+        return True
+    for p in bl["pattern"]:
+        if p.match(t):
+            return True
+    # 全片假名且极短 → 大概率是音效（误判的代价只是漏译，不影响画面）
+    if 2 <= len(t) <= 4 and re.fullmatch(r"[ァ-ヴー]+", t):
+        return True
+    return False
+
+
+# ---------------------------------------------------------------- 目录
+
+def list_images(src_dir: str | Path) -> list[Path]:
+    d = Path(src_dir)
+    if not d.is_dir():
+        return []
+    files = [p for p in d.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
+    files.sort(key=lambda p: _natural_key(p.name))
+    return files
+
+
+def _natural_key(name: str):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
+
+
+def project_dir(src_dir: str | Path) -> Path:
+    src = Path(src_dir)
+    return src.parent / f"{src.name}_zh"
+
+
+def meta_dir(src_dir: str | Path) -> Path:
+    return project_dir(src_dir) / ".mangatrans"
+
+
+def page_json(src_dir: str | Path, page_name: str) -> Path:
+    return meta_dir(src_dir) / "pages" / f"{Path(page_name).stem}.json"
+
+
+def _quarantine(path: Path, err: Exception) -> None:
+    """把读不动的页面 JSON 改名留档，而不是默默当成「没做过」。
+
+    以前 load_page 吞掉异常返回 None，上层就会把这一页重新检测+识别，
+    原来翻好的译文无声无息地没了，磁盘上还看不出发生过什么。
+    """
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    target = path.with_name(f"{path.name}.bad-{stamp}")
+    n = 1
+    while target.exists():
+        n += 1
+        target = path.with_name(f"{path.name}.bad-{stamp}-{n}")
+    try:
+        path.replace(target)
+        line = (f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 页面数据损坏，已隔离："
+                f"{path.name} -> {target.name}（{type(err).__name__}: {err}）\n")
+        log = DATA_DIR / "store.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass
+
+
+def load_page(src_dir: str | Path, page_name: str) -> PageDoc | None:
+    p = page_json(src_dir, page_name)
+    if not p.is_file():
+        return None
+    try:
+        return PageDoc.from_dict(json.loads(p.read_text("utf-8")))
+    except SchemaVersionError:
+        # 数据本身没坏，只是比程序新——绝不能当坏文件隔离，更不能被旧版覆盖
+        raise
+    except Exception as e:
+        _quarantine(p, e)
+        return None
+
+
+def save_page(src_dir: str | Path, doc: PageDoc) -> None:
+    p = page_json(src_dir, doc.page)
+    atomic_write_text(p, json.dumps(doc.to_dict(), ensure_ascii=False, indent=2))
+
+
+def output_path(src_dir: str | Path, page_name: str) -> Path:
+    return project_dir(src_dir) / page_name
+
+
+
+def copy_original(src_dir: str | Path, page_name: str) -> Path:
+    """把原图原样复制到输出目录。
+
+    这一页不需要重绘（没译文 / 全被排除）时用它——逐字节复制，不重新编码，
+    画质零损失，也保证输出目录始终是完整的一整套图。
+    """
+    src = Path(src_dir) / page_name
+    out = output_path(src_dir, page_name)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, out)
+    # copy2 会把源文件的旧 mtime 一起带过来。前端拿 mtime 当图片版本号做缓存失效，
+    # 时间戳倒退可能让它继续用缓存里的旧图——这里统一改成"现在"。
+    os.utime(out, None)
+    return out
+
+
+def save_image(img_rgb, src_dir: str | Path, page_name: str) -> Path:
+    from PIL import Image
+
+    out = output_path(src_dir, page_name)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    im = Image.fromarray(img_rgb)
+    ext = out.suffix.lower()
+    if ext in (".jpg", ".jpeg"):
+        im.save(out, quality=95, subsampling=0)
+    elif ext == ".webp":
+        im.save(out, quality=95)
+    else:
+        im.save(out)
+    return out

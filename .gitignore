@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+*.log
+.tmp/
+# 本机配置（含加密后的 key）与中间产物，不进库
+data/config.json
+data/models/
+samples_zh/
+*.egg-info/
+# 助手的工作记忆，属于本机状态
+.workbuddy/
