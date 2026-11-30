@@ -750,6 +750,19 @@ class DetectPanelStaticTest(unittest.TestCase):
         self.assertIsNone(re.search(r'<button[^>]*data-dpreset="custom"', self.html),
                           "「自定义」只是状态灯，不该做成可点按钮")
 
+    def test_presets_keep_gap_small(self):
+        """close_gap 是「描边断口修复」，不是灵敏度，预设里不该超过 2。
+
+        膨胀半径 = gap：gap=4 会把贴边的字一并膨胀，和气泡描边粘成一片，
+        白区被切出深凹槽、圆度从 0.8 掉到 0.08，塞满字的气泡整块被判死。
+        实测 990×1440 的页面：宽松档（gap=4）漏掉两个满是字的气泡，标准档（gap=2）反而检出。
+        """
+        js = (ROOT / "manga_trans" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+        block = js.split("const DETECT_PRESETS = {", 1)[1].split("};", 1)[0]
+        gaps = [float(x) for x in re.findall(r"close_gap:\s*([\d.]+)", block)]
+        self.assertEqual(len(gaps), 3, f"三档预设应各有一个 close_gap，实际 {gaps}")
+        self.assertLessEqual(max(gaps), 2, f"预设里的缺口闭运算过大：{gaps}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

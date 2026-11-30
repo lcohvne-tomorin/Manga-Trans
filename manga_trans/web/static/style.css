@@ -2150,6 +2150,12 @@ details.collapsible:not([open]) > summary::after {
   margin-top: 2px;
 }
 
+/* 只在把「缺口闭运算」调大时才出现的警告 */
+.hint-inline.warn {
+  color: var(--warn);
+  margin-top: 8px;
+}
+
 /* Browse modal */
 .browse-path {
   display: flex;

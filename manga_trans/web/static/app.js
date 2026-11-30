@@ -1693,14 +1693,19 @@ async function openSettings() {
 /* 检测灵敏度三档。数字是实测出来的，不是拍的：
    6 类「该检出」样例上，标准档召回 3/6、宽松档 5/6（多捞回灰底气泡和大旁白框）；
    3 张干扰图（网点、纯线稿、不规则白区）上三档误检都是 0。
-   再往上放宽就没意义了——缺口闭运算超过 4 会把相邻笔画粘成一片，
-   实测 gap=6 会让一页的检出从 5 个掉到 2 个。 */
+
+   注意 close_gap 只做「描边断口修复」，不跟着灵敏度走：三档都用 ≤2。
+   早期把宽松档设成 4，实测适得其反——膨胀 9px 会把贴边的字和描边粘成一片，
+   白区被切出深凹槽、圆度从 0.8 掉到 0.08，塞满字的密排气泡整块被判死
+   （990×1440 的本子第 15 页：宽松档漏掉两个满是字的气泡，标准档反而能检出）。
+   整本 16 页统计也印证：gap=4 共 167 框 < gap=3 的 178 < gap=2 的 174，
+   峰值在 3 但 4 明显掉档。要修断口请在面板上手动调这一格，别塞进预设。 */
 const DETECT_PRESETS = {
   strict: { min_luma: 175, max_area_ratio: 0.15, min_stroke_area: 18, close_gap: 1,
             min_circularity: 0.70, min_charlike: 3, max_line_ink: 0.30, min_fill: 0.55 },
   normal: { min_luma: 165, max_area_ratio: 0.20, min_stroke_area: 15, close_gap: 2,
             min_circularity: 0.60, min_charlike: 2, max_line_ink: 0.35, min_fill: 0.50 },
-  loose: { min_luma: 130, max_area_ratio: 0.40, min_stroke_area: 9, close_gap: 4,
+  loose: { min_luma: 130, max_area_ratio: 0.40, min_stroke_area: 9, close_gap: 2,
            min_circularity: 0.42, min_charlike: 1, max_line_ink: 0.55, min_fill: 0.38 },
 };
 
@@ -1732,11 +1737,19 @@ function markDetectPreset(name) {
   });
 }
 
+/* 缺口闭运算 ≥3 时警告：膨胀半径跟着 gap 走，会把贴边的字和描边粘住，
+   密排气泡反而漏检（详见 DETECT_PRESETS 注释） */
+function updateGapWarn() {
+  const el = $("dGapWarn");
+  if (el) el.hidden = !(parseFloat($("dGap").value) >= 3);
+}
+
 function applyDetectPreset(name) {
   const p = DETECT_PRESETS[name];
   if (!p) return;
   for (const [k, id] of Object.entries(DETECT_FIELDS)) $(id).value = p[k];
   syncAllDetectSliders();
+  updateGapWarn();
   markDetectPreset(name);
 }
 
@@ -1752,6 +1765,7 @@ function syncAllDetectSliders() {
 
 /* 手改任一数字或拖任一滑块后，等于某档就点亮那档，否则亮「自定义」 */
 function syncDetectPreset() {
+  updateGapWarn();
   const cur = {};
   for (const [k, id] of Object.entries(DETECT_FIELDS)) cur[k] = parseFloat($(id).value);
   for (const [name, p] of Object.entries(DETECT_PRESETS)) {
