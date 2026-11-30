@@ -113,6 +113,14 @@ class OcrReq(BaseModel):
     box_id: int
 
 
+class TranslateReq(BaseModel):
+    dir: str
+    name: str
+    box_id: int
+    # 是否带上同页邻框当上下文（仍是 1 次请求，不额外计费）
+    context: bool = True
+
+
 class AddBoxReq(BaseModel):
     dir: str
     name: str
@@ -326,6 +334,39 @@ def reocr(req: OcrReq):
     except Exception as e:
         raise HTTPException(500, str(e))
     return {"text": text}
+
+
+@app.post("/api/page/translate")
+def translate_box(req: TranslateReq):
+    """单框重翻译：只花一次请求，不重跑整页。
+
+    先把磁盘上的页面读出来（前端在调用前会 saveDoc），翻完只改这一个框再落盘，
+    同页其它框的译文一个字都不动。
+    """
+    _assert_idle("翻译单框")
+    src = Path(req.dir)
+    doc = store.load_page(src, req.name)
+    if doc is None:
+        raise HTTPException(404, "页面未初始化")
+    box = doc.box(req.box_id)
+    if box is None:
+        raise HTTPException(404, "框不存在")
+    if not (box.src_text or "").strip():
+        raise HTTPException(400, "这个框还没有原文，先识别或手填原文")
+    cfg = cfg_mod.load_config()
+    if not (cfg.get("api", {}).get("api_key") or "").strip():
+        raise HTTPException(400, "未配置 API key，请点右上角「设置」填写")
+    try:
+        zh, warns = pipeline.translate_box(doc, box, cfg, context=req.context)
+    except Exception as e:
+        raise HTTPException(502, f"翻译失败：{e}")
+    if not zh:
+        more = f"（{warns[0]}）" if warns else ""
+        raise HTTPException(502, f"模型没有返回译文{more}")
+    box.tgt_text = zh
+    box.status = "translated"
+    store.save_page(src, doc)
+    return {"ok": True, "zh": zh, "box": box.to_dict(), "warnings": warns}
 
 
 def _resolve_add_polygon(req: AddBoxReq, img_w: int, img_h: int) -> list[list[int]]:

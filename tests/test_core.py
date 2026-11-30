@@ -425,6 +425,102 @@ class OcrKeyLayoutTest(unittest.TestCase):
         self.assertTrue(missing, "4.x 布局下无条件重映射必然丢权重——这正是要按布局判断的原因")
 
 
+class SingleBoxTranslateTest(unittest.TestCase):
+    """单框重翻译：只送一个条目、带上邻框上下文、只认 id=1 的返回。"""
+
+    CFG = {"api": {"base_url": "http://local", "api_key": "sk-test", "model": "m",
+                   "temperature": 0.3, "timeout": 5, "chunk_size": 30, "use_glossary": True}}
+
+    def _doc(self) -> PageDoc:
+        def box(i, x, y, src, tgt=""):
+            return TextBox(id=i, polygon=[[x, y], [x + 10, y], [x + 10, y + 10], [x, y + 10]],
+                           src_text=src, tgt_text=tgt)
+
+        return PageDoc(page="p1.jpg", width=1200, height=1000, lang="ja", boxes=[
+            box(1, 0, 0, "おはよう", "早上好"),
+            box(2, 60, 0, "おやすみ"),
+            box(3, 1100, 900, "遠いせりふ"),
+        ])
+
+    def test_context_prefers_near_boxes_and_keeps_existing_zh(self):
+        from manga_trans import pipeline
+        doc = self._doc()
+        ctx = pipeline.box_context(doc, doc.boxes[1])
+        self.assertIn("おはよう → 早上好", ctx)      # 已有译文要一起给，锁住人名与语气
+        self.assertIn("遠いせりふ", ctx)
+        self.assertLess(ctx.index("おはよう"), ctx.index("遠いせりふ"))  # 近的排前面
+        self.assertNotIn("おやすみ", ctx)            # 自己不能进上下文
+
+    def test_translate_box_sends_one_item_with_context(self):
+        from unittest import mock
+        from manga_trans import pipeline
+        doc = self._doc()
+        seen = {}
+
+        class FakeTranslator:
+            def __init__(self, cfg):
+                seen["cfg"] = cfg
+
+            def translate(self, items, glossary=None, should_stop=None, context=""):
+                seen["items"] = items
+                seen["context"] = context
+                return {1: "晚安"}, []
+
+        with mock.patch.object(pipeline, "Translator", FakeTranslator):
+            zh, warns = pipeline.translate_box(doc, doc.boxes[1], self.CFG)
+        self.assertEqual((zh, warns), ("晚安", []))
+        self.assertEqual(len(seen["items"]), 1)
+        self.assertEqual(seen["items"][0]["text"], "おやすみ")
+        self.assertIn("おはよう → 早上好", seen["context"])
+
+    def test_translate_box_without_context_flag(self):
+        from unittest import mock
+        from manga_trans import pipeline
+        doc = self._doc()
+        seen = {}
+
+        class FakeTranslator:
+            def __init__(self, cfg):
+                pass
+
+            def translate(self, items, glossary=None, should_stop=None, context=""):
+                seen["context"] = context
+                return {1: "晚安"}, []
+
+        with mock.patch.object(pipeline, "Translator", FakeTranslator):
+            pipeline.translate_box(doc, doc.boxes[1], self.CFG, context=False)
+        self.assertEqual(seen["context"], "")
+
+    def test_empty_source_text_is_rejected(self):
+        from manga_trans import pipeline
+        doc = self._doc()
+        with self.assertRaises(ValueError):
+            pipeline.translate_box(doc, doc.boxes[0].__class__(
+                id=9, polygon=[[0, 0], [1, 0], [1, 1]], src_text="  "), self.CFG)
+
+
+class TranslatePromptTest(unittest.TestCase):
+    """翻译请求本身的组装：上下文只作提示，不能顶替待翻条目。"""
+
+    def test_context_block_is_appended_and_only_item1_returned(self):
+        from manga_trans import translate as tr_mod
+        seen = {}
+
+        class Fake(tr_mod.Translator):
+            def _chat(self, system, user):
+                seen["user"] = user
+                # 模型多返回一条上下文里的“译文”也不能被当成结果
+                return '{"items":[{"id":1,"zh":"晚安"},{"id":2,"zh":"不该出现"}]}'
+
+        tr = Fake({"api": {"base_url": "http://local", "api_key": "sk-test", "model": "m"}})
+        got, warns = tr.translate([{"id": 1, "text": "おやすみ", "page": "p1.jpg", "vertical": True}],
+                                  [], context="- おはよう → 早上好")
+        self.assertEqual(got, {1: "晚安"})
+        self.assertEqual(warns, [])
+        self.assertIn("おはよう → 早上好", seen["user"])
+        self.assertIn("不要翻译、不要输出", seen["user"])
+
+
 class DetectSampleTest(unittest.TestCase):
     @unittest.skipUnless((ROOT / "samples" / "page001.jpg").is_file(), "样例图缺失")
     def test_sample_page_finds_boxes(self):

@@ -160,6 +160,53 @@ def translate_docs(src_dir: str | Path, docs: list[PageDoc], cfg: dict,
     return result, warnings, glossary or []
 
 
+# ---------------------------------------------------------------- 单框重翻译
+
+def _center(b: TextBox) -> tuple[float, float]:
+    xs = [p[0] for p in b.polygon] or [0]
+    ys = [p[1] for p in b.polygon] or [0]
+    return sum(xs) / len(xs), sum(ys) / len(ys)
+
+
+def box_context(doc: PageDoc, box: TextBox, limit: int = 8) -> str:
+    """同页离得最近的几个框，作为单框重翻译的上下文。
+
+    挨得近的多半在同一个画面、同一段对话里；已翻好的条目带上译文，
+    能把这一页的人名和称谓钉住。只读，不改任何数据。
+    """
+    cx, cy = _center(box)
+    near: list[tuple[float, TextBox]] = []
+    for b in doc.boxes:
+        if b is box or not (b.src_text or "").strip():
+            continue
+        bx, by = _center(b)
+        near.append((((bx - cx) ** 2 + (by - cy) ** 2) ** 0.5, b))
+    near.sort(key=lambda t: t[0])
+    lines = []
+    for _, b in near[:max(0, limit)]:
+        zh = (b.tgt_text or "").strip()
+        lines.append(f"- {b.src_text.strip()}" + (f" → {zh}" if zh else ""))
+    return "\n".join(lines)
+
+
+def translate_box(doc: PageDoc, box: TextBox, cfg: dict,
+                  context: bool = True) -> tuple[str, list[str]]:
+    """只翻一个框，一次请求。返回 (译文, warnings)。
+
+    和整页翻译的区别：不建术语表（那要额外一次请求），改用同页邻框当上下文，
+    人名与语气靠邻居的已有译文兜住。
+    """
+    text = (box.src_text or "").strip()
+    if not text:
+        raise ValueError("这个框还没有原文，先识别或手填原文")
+    tr = Translator(cfg)
+    items = [{"id": 1, "text": text, "page": doc.page,
+              "vertical": box.style.direction == "v"}]
+    ctx = box_context(doc, box) if context else ""
+    result, warnings = tr.translate(items, [], context=ctx)
+    return (result.get(1) or "").strip(), warnings
+
+
 # ---------------------------------------------------------------- 渲染
 
 def render_doc(src_dir: str | Path, doc: PageDoc, cfg: dict) -> Path:

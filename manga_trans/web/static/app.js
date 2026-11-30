@@ -870,6 +870,7 @@ function populateBoxEditor(b) {
   $("fEnabled").checked = !!b.enabled;
   $("fSrc").value = b.src_text || "";
   $("fTgt").value = b.tgt_text || "";
+  $("btnRetrans").disabled = !(b.src_text || "").trim();
   setDirSeg((b.style && b.style.direction) || "h");
 
   const sz = (b.style && b.style.size) || 0;
@@ -2049,6 +2050,47 @@ function bind() {
     }
   };
 
+  // 单框重翻译：只打一次接口，整页其它框的译文不动
+  $("btnRetrans").onclick = async () => {
+    if (!S.doc || S.sel == null) return;
+    const btn = $("btnRetrans");
+    if (btn.dataset.busy === "1") return;
+    const id = S.sel;
+    const page = S.cur;
+    if (!($("fSrc").value || "").trim()) {
+      toast("这个框还没有原文，先识别或手填原文", "error");
+      return;
+    }
+    btn.dataset.busy = "1";
+    btn.disabled = true;
+    btn.textContent = "翻译中…";
+    try {
+      await saveDoc();   // 后端读的是磁盘，先把刚手改的原文落盘
+      const r = await api("/api/page/translate", { dir: S.dir, name: page, box_id: id });
+      // 期间切了页或切了框：后端已经存好了，但别把译文写进别人身上
+      if (S.sel !== id || S.cur !== page) return;
+      $("fTgt").value = r.zh || "";
+      applyEditor(true);
+      await quickRender();
+      toast("已重新翻译 #" + id, "done");
+    } catch (e) {
+      toast(String(e.message), "error");
+    } finally {
+      btn.dataset.busy = "";
+      btn.disabled = false;
+      btn.textContent = "重翻译";
+      const b = S.doc && S.doc.boxes.find((x) => x.id === S.sel);
+      if (b) btn.disabled = !(b.src_text || "").trim();
+    }
+  };
+
+  // 原文是空的就没得翻；手填之后要立刻可用
+  $("fSrc").addEventListener("input", () => {
+    const btn = $("btnRetrans");
+    if (btn.dataset.busy === "1") return;
+    btn.disabled = !($("fSrc").value || "").trim();
+  });
+
   $("btnDelete").onclick = async () => {
     if (S.sel == null) return;
     const ok = await uiConfirm({
@@ -2133,6 +2175,10 @@ function bind() {
       e.preventDefault();
       $("fEnabled").checked = !$("fEnabled").checked;
       applyEditor();
+    } else if (k === "t") {
+      if (!S.doc || S.sel == null) return;
+      e.preventDefault();
+      $("btnRetrans").click();
     } else if (k === "h") {
       e.preventDefault();
       $("btnToggleOverlay").click();

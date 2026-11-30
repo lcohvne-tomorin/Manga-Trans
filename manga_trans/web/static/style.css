@@ -279,9 +279,14 @@ kbd {
   transition: background 0.12s, color 0.12s;
 }
 
-.btn-mini:hover {
+.btn-mini:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text);
+}
+
+.btn-mini:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .has-badge {

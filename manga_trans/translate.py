@@ -112,10 +112,11 @@ class Translator:
 
     # ------------------------------------------------------------ 主入口
     def translate(self, items: list[dict], glossary: list[dict] | None = None,
-                  should_stop: Any = None) -> tuple[dict[int, str], list[str]]:
+                  should_stop: Any = None, context: str = "") -> tuple[dict[int, str], list[str]]:
         """items: [{id, text, page, vertical}] → ({id: 译文}, warnings)
 
         should_stop：可选回调，返回 True 时在批次之间停下，已完成的部分保留。
+        context：同页邻框的原文/已有译文，只当提示，不参与输出。单框重翻译用。
         """
         result: dict[int, str] = {}
         warnings: list[str] = []
@@ -125,11 +126,19 @@ class Translator:
             raise TranslateError("未配置 API key，请点右上角「设置」填写")
 
         glossary = glossary or []
+        # 只认自己送进去的 id：模型偶尔会把上下文行也编个号返回，
+        # 批处理时那个号可能正好撞上另一个框，静默写错译文比丢掉更难查。
+        want = {it["id"] for it in items}
         gtxt = ""
         if glossary:
             gtxt = "\n\n【已确定的术语表，必须严格沿用】\n" + "\n".join(
                 f"{g['src']} → {g['zh']}" for g in glossary
             )
+        ctxt = ""
+        if context.strip():
+            # 这些行没有 id，模型不会当成待翻条目；再明说一遍，防止它自作多情地补译
+            ctxt = ("\n\n【本页邻近对白，仅供理解上下文、统一人名与语气】\n"
+                    "不要翻译、不要输出这些行：\n" + context.strip())
 
         for start in range(0, len(items), self.chunk_size):
             if should_stop and should_stop():
@@ -145,7 +154,7 @@ class Translator:
                 }
                 for it in chunk
             ]
-            user = json.dumps({"items": payload}, ensure_ascii=False) + gtxt
+            user = json.dumps({"items": payload}, ensure_ascii=False) + gtxt + ctxt
             try:
                 raw = self._chat(SYSTEM_PROMPT, user)
                 data = _extract_json(raw)
@@ -157,10 +166,12 @@ class Translator:
                         continue
                     bid = int(row.get("id", -1))
                     zh = (row.get("zh") or row.get("text") or "").strip()
-                    if bid >= 0 and zh:
+                    if bid in want and zh:
                         result[bid] = zh
             except Exception as e:
-                warnings.append(f"第 {start // self.chunk_size + 1} 批翻译失败：{e}")
+                # 单条请求（单框重翻译）没有「第几批」这回事，别让提示显得像批量失败
+                msg = f"第 {start // self.chunk_size + 1} 批翻译失败：{e}" if len(items) > 1 else f"翻译失败：{e}"
+                warnings.append(msg)
                 # 兜底：逐条重试一次
                 for it in chunk:
                     if it["id"] in result:
@@ -170,14 +181,15 @@ class Translator:
                     try:
                         raw = self._chat(
                             SYSTEM_PROMPT,
-                            json.dumps({"items": [{"id": it["id"], "src": it["text"]}]}, ensure_ascii=False) + gtxt,
+                            json.dumps({"items": [{"id": it["id"], "src": it["text"]}]}, ensure_ascii=False) + gtxt + ctxt,
                         )
                         data = _extract_json(raw)
                         got = data.get("items") if isinstance(data, dict) else data
                         for row in got or []:
                             zh = (row.get("zh") or "").strip()
-                            if zh:
-                                result[int(row.get("id", -1))] = zh
+                            rid = int(row.get("id", -1))
+                            if rid in want and zh:
+                                result[rid] = zh
                     except Exception:
                         pass
         return result, warnings

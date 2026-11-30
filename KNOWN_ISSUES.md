@@ -62,7 +62,7 @@
 **修法**：
 - 后端增加 `POST /api/job/cancel` + `threading.Event`；任务循环在每页开头、翻译在每批开头检查标志位，
   命中则 `stage="已取消"` 退出，已完成页面保留。前端在日志弹窗里给「取消任务」按钮。
-- `/api/page/save|render|detect|addbox` 与未初始化页面的打开请求在任务运行期间返回 409；
+- `/api/page/save|render|detect|addbox|translate` 与未初始化页面的打开请求在任务运行期间返回 409；
   前端右栏同时加 `busy` 锁（半透明 + 不可点），重开窗口时 `boot()` 会读 `/api/job` 自动恢复锁定态。
 
 **验证**：接口层实测保存/渲染均返回 409 且带可读提示；取消后 `/api/job` 返回

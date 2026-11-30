@@ -354,7 +354,10 @@
 
         <div class="field-head">
           <label class="field-label" for="fTgt">译文</label>
-          <span class="muted small" id="tgtHint">回车换行 / 竖排起新列</span>
+          <div class="field-tools">
+            <span class="muted small" id="tgtHint">回车换行 / 竖排起新列</span>
+            <button type="button" class="btn-mini" id="btnRetrans" title="只重新翻译当前框，不跑整页（快捷键 T）">重翻译</button>
+          </div>
         </div>
         <textarea id="fTgt" rows="3" spellcheck="false" placeholder="输入中文译文，停手后自动嵌字…"></textarea>
       </div>
@@ -666,6 +669,7 @@
         <div class="sc-item"><kbd>N</kbd><span>开启 / 退出补框模式</span></div>
         <div class="sc-item"><kbd>L</kbd><span>用套索补框（沿文字轮廓圈选）</span></div>
         <div class="sc-item"><kbd>E</kbd><span>切换当前框「处理 / 跳过」</span></div>
+        <div class="sc-item"><kbd>T</kbd><span>重新翻译当前框（不跑整页）</span></div>
         <div class="sc-item"><kbd>H</kbd><span>显示 / 隐藏框线覆盖层</span></div>
         <div class="sc-item"><kbd>按住 Space</kbd><span>临时对比原图</span></div>
         <div class="sc-item"><kbd>Ctrl + S</kbd><span>立即保存并渲染本页</span></div>
