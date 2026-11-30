@@ -980,7 +980,10 @@ kbd {
   overflow: auto;
   display: flex;
   align-items: flex-start;
-  justify-content: center;
+  /* 不能用 center：flex 居中对负剩余空间无能为力，内容超宽时会向左溢出到滚动起点之外，
+     放大后左侧那截永远滚不到（看起来像被页面目录挡住）。水平居中交给 .canvas 的 margin:auto，
+     它只在有富余空间时生效，空间不足时归零 → 从 padding 左边缘开始，左侧可滚。 */
+  justify-content: flex-start;
   padding: 24px 24px 68px;
   position: relative;
   background-color: var(--bg-canvas);
@@ -1050,6 +1053,11 @@ kbd {
   pointer-events: none;
 }
 
+/* 补框时覆盖层整体让开点击：点到已有框只会误选中，还会重绘 overlay 把钢笔预览清掉 */
+.canvas.adding svg {
+  pointer-events: none;
+}
+
 .canvas svg .hit {
   fill: rgba(91, 140, 255, 0.001);
   cursor: pointer;
@@ -1110,12 +1118,45 @@ kbd {
   vector-effect: non-scaling-stroke;
 }
 
-/* 套索正在勾轮廓：虚线，松手后由后端简化成折线多边形 */
-.canvas svg .ghost.lasso {
+/* 钢笔补框：已确定的折线、顶点手柄、到鼠标的橡皮筋。
+   点击是精确落点，折线本身就是最终多边形，不再像套索那样需要后端简化。 */
+.canvas svg .ghost.pen {
   fill: rgba(91, 140, 255, 0.10);
-  stroke-dasharray: 7 4;
   stroke-linejoin: round;
   stroke-linecap: round;
+}
+
+.canvas svg .ghost.pen.closing {
+  fill: rgba(91, 140, 255, 0.22);
+  stroke-width: 2.6;
+}
+
+.canvas svg .pen-rubber {
+  stroke: var(--accent);
+  stroke-width: 1.6;
+  stroke-dasharray: 5 4;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.canvas svg .pen-rubber.pen-close {
+  opacity: 0.45;
+}
+
+.canvas svg .pen-dot {
+  fill: #fff;
+  stroke: var(--accent);
+  stroke-width: 1.6;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.canvas svg .pen-dot.first {
+  fill: var(--accent);
+}
+
+.canvas svg .pen-dot.hot {
+  stroke-width: 3.2;
 }
 
 .canvas svg .tarea {

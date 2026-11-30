@@ -128,9 +128,12 @@ class AddBoxReq(BaseModel):
     y: int = 0
     w: int = 0
     h: int = 0
-    # 套索补框：任意多边形顶点。给了就用它，x/y/w/h 被忽略。
+    # 钢笔补框：任意多边形顶点。给了就用它，x/y/w/h 被忽略。
     # 用 float 收，内部统一取整——前端偶尔会传出小数，没必要为这个回 422。
     points: list[list[float]] | None = None
+    # true 表示这些点是钢笔逐个点出来的顶点：原样保留，不做抽稀简化。
+    # 老客户端传的手绘套索轨迹不带这个标志，仍走 approxPolyDP 简化。
+    pen: bool = False
 
 
 class ConfigReq(BaseModel):
@@ -370,26 +373,28 @@ def translate_box(req: TranslateReq):
 
 
 def _resolve_add_polygon(req: AddBoxReq, img_w: int, img_h: int) -> list[list[int]]:
-    """补框请求 → 轮廓。套索取手画点集（抽稀+简化），否则用矩形四角。"""
+    """补框请求 → 轮廓。带 points 时用钢笔点集，否则用矩形四角。"""
     raw = [p for p in (req.points or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
     if len(raw) >= 3:
         if len(raw) > 2000:
-            raise HTTPException(400, "套索点数过多，请重新圈选")
+            raise HTTPException(400, "轮廓点数过多，请重新描一遍")
         clean: list[list[int]] = []
         for p in raw:
             x = max(0, min(img_w - 1, int(p[0])))
             y = max(0, min(img_h - 1, int(p[1])))
-            # 手抖产生的相邻重复点没有信息量，先压掉
+            # 相邻重复点没有信息量，先压掉
             if clean and abs(x - clean[-1][0]) + abs(y - clean[-1][1]) < 2:
                 continue
             clean.append([x, y])
         if (len(clean) >= 4
                 and abs(clean[0][0] - clean[-1][0]) + abs(clean[0][1] - clean[-1][1]) < 3):
-            clean.pop()  # 套索首尾重合（画满一圈才松手）
+            clean.pop()  # 首尾重合（钢笔点回起点 / 老套索画满一圈）
         if len(clean) < 3:
-            raise HTTPException(400, "套索轨迹太短，请重新圈选")
-        # 手画的轮廓点很密，简化成十来个折点：擦除/排版都不需要像素级顶点，
-        # 存进 JSON 也更好读。approxPolyDP 只会从原顶点里挑，不会造新点。
+            raise HTTPException(400, "轮廓至少要 3 个点，请重新描一遍")
+        # 钢笔每次点击就是一个顶点，点不多、也不抖，原样保留才不辜负用户手工对的位置；
+        # 老客户端的套索轨迹是手画的一长串点，仍按原来的逻辑抽稀。
+        if req.pen:
+            return clean
         arr = np.array(clean, dtype=np.int32).reshape(-1, 1, 2)
         peri = float(cv2.arcLength(arr, True))
         eps = max(1.5, peri * 0.004)
@@ -420,7 +425,7 @@ def add_box(req: AddBoxReq):
     ys = [p[1] for p in poly]
     bw, bh = max(xs) - min(xs), max(ys) - min(ys)
     if bw < 6 or bh < 6:
-        raise HTTPException(400, "补框太小了，请重新圈选")
+        raise HTTPException(400, "补框太小了，请重新描一遍")
     direction = "v" if (rcfg.get("direction") == "v" and bh > bw * 1.2) else "h"
     box = TextBox(
         id=doc.next_id(),

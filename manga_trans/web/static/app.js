@@ -20,7 +20,8 @@ const S = {
   showOverlay: true,
   sel: null,
   addMode: false,
-  addShape: (() => { try { return localStorage.getItem("mt.addShape") === "lasso" ? "lasso" : "rect"; } catch (e) { return "rect"; } })(),
+  // 老版本存过 "lasso"，统一迁移到 "pen"（套索已换成钢笔）
+  addShape: (() => { try { const v = localStorage.getItem("mt.addShape"); return (v === "pen" || v === "lasso") ? "pen" : "rect"; } catch (e) { return "rect"; } })(),
   fonts: [],
   cfg: null,
   outVersion: 0,
@@ -1301,6 +1302,7 @@ function waitJob(onDone) {
 /* ------------------------------------------------------------------ 补框与画布平移 */
 
 let addBoxAbort = null;
+let addBoxKey = null;
 
 function polyArea(pts) {
   let s = 0;
@@ -1313,11 +1315,21 @@ function polyArea(pts) {
 function setupAddBox() {
   const svg = $("overlay");
   const canvas = $("canvas");
+  const ns = "http://www.w3.org/2000/svg";
   let start = null;      // 矩形起点
   let ghost = null;      // 矩形预览
-  let lassoPts = null;   // 套索轨迹（文档坐标）
-  let lassoEl = null;    // 套索预览折线
-  let dimText = null;    // 跟着鼠标的尺寸/点数
+  let penPts = [];       // 钢笔已确定的顶点（文档坐标）
+  let penLine = null;    // 钢笔已确定的折线
+  let penRubber = null;  // 最后一点 → 鼠标
+  let penClose = null;   // 鼠标 → 第一点（提示闭合后的形状）
+  let penDots = null;    // 顶点手柄
+  let dimText = null;    // 跟着鼠标的尺寸
+
+  // 屏幕 1px 等于多少文档像素：手柄粗细、命中半径都按屏幕尺寸换算，缩放后手感不变
+  function pxScale() {
+    const r = canvas.getBoundingClientRect();
+    return r.width > 0 && S.doc ? S.doc.width / r.width : 1;
+  }
 
   function toDoc(e) {
     const r = canvas.getBoundingClientRect();
@@ -1334,14 +1346,110 @@ function setupAddBox() {
     dimText.textContent = text;
   }
 
+  function clearPen() {
+    penPts = [];
+    [penLine, penRubber, penClose, penDots].forEach((el) => { if (el) el.remove(); });
+    penLine = penRubber = penClose = penDots = null;
+  }
+
+  // 重画钢笔折线、顶点手柄和到鼠标的橡皮筋；hover 为空表示鼠标不在画布上
+  function drawPen(hover) {
+    if (!penPts.length) { clearPen(); return; }
+    // overlay 被 drawOverlay 重绘过（按 H、自动渲染等）会把预览节点摘掉，重建一套
+    if (penLine && !penLine.isConnected) {
+      penLine = penRubber = penClose = penDots = null;
+    }
+    if (!penLine) {
+      penLine = document.createElementNS(ns, "polyline");
+      penLine.setAttribute("class", "ghost pen");
+      svg.appendChild(penLine);
+      penDots = document.createElementNS(ns, "g");
+      svg.appendChild(penDots);
+      penClose = document.createElementNS(ns, "line");
+      penClose.setAttribute("class", "pen-rubber pen-close");
+      svg.appendChild(penClose);
+      penRubber = document.createElementNS(ns, "line");
+      penRubber.setAttribute("class", "pen-rubber");
+      svg.appendChild(penRubber);
+    }
+    const s = pxScale();
+    const first = penPts[0];
+    const atFirst = hover && penPts.length >= 3 &&
+      Math.hypot(hover[0] - first[0], hover[1] - first[1]) <= 9 * s;
+
+    penLine.setAttribute("points", penPts.map((p) => p.join(",")).join(" "));
+
+    penDots.textContent = "";
+    penPts.forEach(([x, y], i) => {
+      const c = document.createElementNS(ns, "circle");
+      c.setAttribute("cx", x);
+      c.setAttribute("cy", y);
+      c.setAttribute("r", (i === 0 ? 4.4 : 3.4) * s);
+      c.setAttribute("class", "pen-dot" + (i === 0 ? " first" : "") + (i === 0 && atFirst ? " hot" : ""));
+      penDots.appendChild(c);
+    });
+
+    const last = penPts[penPts.length - 1];
+    const show = !!hover;
+    if (show) {
+      penRubber.setAttribute("x1", last[0]);
+      penRubber.setAttribute("y1", last[1]);
+      penRubber.setAttribute("x2", hover[0]);
+      penRubber.setAttribute("y2", hover[1]);
+      penClose.setAttribute("x1", hover[0]);
+      penClose.setAttribute("y1", hover[1]);
+      penClose.setAttribute("x2", first[0]);
+      penClose.setAttribute("y2", first[1]);
+    }
+    penRubber.setAttribute("visibility", show ? "visible" : "hidden");
+    penClose.setAttribute("visibility", show && penPts.length >= 2 ? "visible" : "hidden");
+    penLine.setAttribute("class", "ghost pen" + (atFirst ? " closing" : ""));
+  }
+
+  function finishPen() {
+    if (penPts.length < 3) {
+      toast("钢笔至少要点 3 个点才能围出区域", "error");
+      return false;
+    }
+    if (polyArea(penPts) < 64) {
+      toast("围出的区域太小了：再描几点，或按 Backspace 撤掉重点的", "error");
+      return false;
+    }
+    const pts = penPts.slice();
+    clearPen();
+    submit({ points: pts, pen: true });
+    return true;
+  }
+
   function abort() {
     start = null;
-    lassoPts = null;
+    clearPen();
     if (ghost) { ghost.remove(); ghost = null; }
-    if (lassoEl) { lassoEl.remove(); lassoEl = null; }
     if (dimText) { dimText.remove(); dimText = null; }
   }
   addBoxAbort = abort;
+
+  // 钢笔的键盘操作：返回 true 表示这次按键已被消费
+  addBoxKey = (e) => {
+    if (!S.addMode || S.addShape !== "pen") return false;
+    if (e.key === "Backspace" || e.key === "Delete") {
+      if (!penPts.length) return false;
+      penPts.pop();
+      drawPen();
+      return true;
+    }
+    if (e.key === "Enter") {
+      if (!penPts.length) return false;
+      finishPen();
+      return true;
+    }
+    if (e.key === "Escape") {
+      if (!penPts.length) return false;   // 交给全局：退出补框
+      clearPen();
+      return true;
+    }
+    return false;
+  };
 
   async function submit(payload) {
     try {
@@ -1361,43 +1469,40 @@ function setupAddBox() {
   canvas.addEventListener("mousedown", (e) => {
     if (e.button !== 0 || !S.addMode || !S.doc) return;
     const [x, y] = toDoc(e);
-    const ns = "http://www.w3.org/2000/svg";
+
+    if (S.addShape === "pen") {
+      e.preventDefault();
+      // 点回起点就算闭合；半径按屏幕 9px 换算，放大缩小都好点中
+      if (penPts.length >= 3 &&
+          Math.hypot(x - penPts[0][0], y - penPts[0][1]) <= 9 * pxScale()) {
+        finishPen();
+        return;
+      }
+      penPts.push([x, y]);
+      drawPen([x, y]);
+      return;
+    }
+
     dimText = document.createElementNS(ns, "text");
     dimText.setAttribute("class", "lbl");
     dimText.style.fontSize = Math.max(12, Math.round(S.doc.width / 68)) + "px";
     svg.appendChild(dimText);
 
-    if (S.addShape === "lasso") {
-      lassoPts = [[x, y]];
-      lassoEl = document.createElementNS(ns, "polyline");
-      lassoEl.setAttribute("class", "ghost lasso");
-      lassoEl.setAttribute("points", `${x},${y}`);
-      svg.appendChild(lassoEl);
-      dim("松开完成圈选", x, y);
-    } else {
-      start = [x, y];
-      ghost = document.createElementNS(ns, "rect");
-      ghost.setAttribute("class", "ghost");
-      ghost.setAttribute("x", x);
-      ghost.setAttribute("y", y);
-      ghost.setAttribute("width", 0);
-      ghost.setAttribute("height", 0);
-      svg.appendChild(ghost);
-    }
+    start = [x, y];
+    ghost = document.createElementNS(ns, "rect");
+    ghost.setAttribute("class", "ghost");
+    ghost.setAttribute("x", x);
+    ghost.setAttribute("y", y);
+    ghost.setAttribute("width", 0);
+    ghost.setAttribute("height", 0);
+    svg.appendChild(ghost);
     e.preventDefault();
   });
 
   window.addEventListener("mousemove", (e) => {
-    if (lassoPts && lassoEl) {
+    if (S.addMode && S.addShape === "pen" && penPts.length) {
       const [x, y] = toDoc(e);
-      const last = lassoPts[lassoPts.length - 1];
-      // 屏幕约 2~3px 采一个点：够贴合手绘，又不至于存上千个顶点
-      const step = Math.max(2, (S.doc.width || 900) / 420);
-      if (Math.hypot(x - last[0], y - last[1]) >= step && lassoPts.length < 2000) {
-        lassoPts.push([x, y]);
-        lassoEl.setAttribute("points", lassoPts.map((p) => p.join(",")).join(" "));
-      }
-      dim(`${lassoPts.length} 点`, x, y);
+      drawPen([x, y]);
       return;
     }
     if (!start || !ghost) return;
@@ -1413,22 +1518,19 @@ function setupAddBox() {
     dim(`${w} × ${h}`, x0, y0);
   });
 
-  window.addEventListener("mouseup", async (e) => {
-    if (lassoPts) {
-      const pts = lassoPts;
-      const wasAdd = S.addMode;
-      lassoPts = null;
-      if (lassoEl) { lassoEl.remove(); lassoEl = null; }
-      if (dimText) { dimText.remove(); dimText = null; }
-      if (!wasAdd) return;
-      // 少于 3 点、或面积不到 8×8，都当误触
-      if (pts.length < 3 || polyArea(pts) < 64) {
-        toast("套索圈得太小：按住左键沿文字轮廓转一圈再松手", "error");
-        return;
-      }
-      await submit({ points: pts });
-      return;
+  // 双击结束钢笔：双击前的两次 mousedown 各加了一个点，末尾那个与上一个几乎重合，先去掉
+  canvas.addEventListener("dblclick", (e) => {
+    if (!S.addMode || S.addShape !== "pen" || !penPts.length) return;
+    e.preventDefault();
+    if (penPts.length >= 2) {
+      const a = penPts[penPts.length - 1];
+      const b = penPts[penPts.length - 2];
+      if (Math.hypot(a[0] - b[0], a[1] - b[1]) <= 4 * pxScale()) penPts.pop();
     }
+    finishPen();
+  });
+
+  window.addEventListener("mouseup", async (e) => {
     if (!start || !ghost) return;
     const [x, y] = toDoc(e);
     const x0 = Math.min(x, start[0]);
@@ -1453,12 +1555,16 @@ function setAddMode(on, shape) {
   $("btnAddBox").classList.toggle("primary", S.addMode);
   $("addBoxBanner").hidden = !S.addMode;
   $("canvas").style.cursor = S.addMode ? "crosshair" : "";
+  // 补框时覆盖层不接点击：点到已有框会误选中，还会触发 drawOverlay 把钢笔预览清掉
+  $("canvas").classList.toggle("adding", S.addMode);
   $("overlay").classList.toggle("overlay-hidden", !S.showOverlay && !S.addMode);
   drawOverlay();
 }
 
 function setAddShape(shape) {
-  S.addShape = shape === "lasso" ? "lasso" : "rect";
+  S.addShape = shape === "pen" ? "pen" : "rect";
+  // 换形状时把没画完的路径清掉，免得钢笔点留在矩形模式里
+  if (addBoxAbort) addBoxAbort();
   try { localStorage.setItem("mt.addShape", S.addShape); } catch (e) { /* 隐私模式写不进去就算了 */ }
   document.querySelectorAll("#addShapeSeg .segbtn").forEach((b) => {
     b.classList.toggle("active", b.dataset.shape === S.addShape);
@@ -2125,6 +2231,12 @@ function bind() {
     const anyModalOpen = !["browseModal", "settingsModal", "logModal", "shortcutsModal", "confirmModal"]
       .every((id) => $(id).hidden);
 
+    // 钢笔的 Backspace / Enter / Esc 先交给补框逻辑；Esc 在还没落点时返回 false，继续走下面的退出
+    if (S.addMode && addBoxKey && addBoxKey(e)) {
+      e.preventDefault();
+      return;
+    }
+
     if (e.key === "Escape") {
       setAddMode(false);
       $("recentMenu").hidden = true;
@@ -2158,13 +2270,15 @@ function bind() {
       e.preventDefault();
       setAddMode(!S.addMode);
       toast(S.addMode
-        ? (S.addShape === "lasso" ? "已进入套索补框：沿文字轮廓圈一圈（Esc 退出）" : "已进入补框模式：在图上拖出矩形（Esc 退出）")
+        ? (S.addShape === "pen"
+          ? "已进入钢笔补框：逐点点出轮廓，点回起点 / 双击 / 回车闭合（Esc 退出）"
+          : "已进入补框模式：在图上拖出矩形（Esc 退出）")
         : "已退出补框模式");
-    } else if (k === "l") {
+    } else if (k === "p" || k === "l") {
       e.preventDefault();
-      const quit = S.addMode && S.addShape === "lasso";
-      setAddMode(!quit, "lasso");
-      toast(quit ? "已退出补框模式" : "已进入套索补框：沿文字轮廓圈一圈（Esc 退出）");
+      const quit = S.addMode && S.addShape === "pen";
+      setAddMode(!quit, "pen");
+      toast(quit ? "已退出补框模式" : "已进入钢笔补框：逐点点出轮廓，点回起点 / 双击 / 回车闭合（Esc 退出）");
     } else if (k === "e") {
       if (!S.doc || S.sel == null) return;
       e.preventDefault();

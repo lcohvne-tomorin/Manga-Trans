@@ -186,10 +186,10 @@
 
       <!-- 补框方式选择器：只在补框模式出现，占住工具栏这一段的空位，
            不再浮在画布上——画布可缩放滚动，浮层会跑到侧栏底下 -->
-      <div class="toolbar-group add-tools" id="addBoxBanner" hidden title="补框方式：矩形直接拖框，套索沿文字轮廓圈选">
+      <div class="toolbar-group add-tools" id="addBoxBanner" hidden title="补框方式：矩形直接拖框，钢笔逐点描轮廓">
         <div class="seg seg-sm" id="addShapeSeg" role="group" aria-label="补框方式">
           <button type="button" class="segbtn" data-shape="rect" title="按住左键拖出一个矩形">矩形</button>
-          <button type="button" class="segbtn" data-shape="lasso" title="按住左键沿文字轮廓圈一圈，松手自动闭合">套索</button>
+          <button type="button" class="segbtn" data-shape="pen" title="逐点点击描轮廓：点回起点、双击或回车闭合，Backspace 撤销上一点">钢笔</button>
         </div>
         <button type="button" class="btn icon-only sm ghost" id="btnCancelAdd" title="退出补框 (Esc)">
           <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
@@ -213,7 +213,7 @@
       </div>
 
       <div class="toolbar-group">
-        <button class="btn sm" id="btnAddBox" type="button" title="补上漏检文字：矩形拖框，或切到套索沿轮廓圈选（快捷键 N / L）">
+        <button class="btn sm" id="btnAddBox" type="button" title="补上漏检文字：矩形拖框，或切到钢笔逐点描轮廓（快捷键 N / P）">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
           </svg>
@@ -672,7 +672,8 @@
     <div class="shortcuts-body">
       <div class="shortcut-grid">
         <div class="sc-item"><kbd>N</kbd><span>开启 / 退出补框模式</span></div>
-        <div class="sc-item"><kbd>L</kbd><span>用套索补框（沿文字轮廓圈选）</span></div>
+        <div class="sc-item"><kbd>P</kbd><span>用钢笔补框（逐点描文字轮廓）</span></div>
+        <div class="sc-item"><kbd>Backspace</kbd> / <kbd>Enter</kbd><span>钢笔：撤销上一点 / 闭合</span></div>
         <div class="sc-item"><kbd>E</kbd><span>切换当前框「处理 / 跳过」</span></div>
         <div class="sc-item"><kbd>T</kbd><span>重新翻译当前框（不跑整页）</span></div>
         <div class="sc-item"><kbd>H</kbd><span>显示 / 隐藏框线覆盖层</span></div>

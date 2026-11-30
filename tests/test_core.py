@@ -273,7 +273,7 @@ class VerticalPunctuationTest(unittest.TestCase):
 
 
 class AddBoxPolygonTest(unittest.TestCase):
-    """补框轮廓：矩形与套索（手绘点集）都要变成可用的 polygon。"""
+    """补框轮廓：矩形、钢笔点集、老套索手绘轨迹都要变成可用的 polygon。"""
 
     def _req(self, **kw):
         from manga_trans.web.app import AddBoxReq
@@ -290,6 +290,16 @@ class AddBoxPolygonTest(unittest.TestCase):
             self._poly(x=10, y=20, w=100, h=60),
             [[10, 20], [110, 20], [110, 80], [10, 80]],
         )
+
+    def test_pen_points_kept_verbatim(self):
+        # 钢笔点就是用户手工对的位置，哪怕共线也不能被简化掉
+        pts = [[100, 100], [150, 100], [200, 100], [250, 100],
+               [250, 160], [250, 220], [180, 220], [100, 220]]
+        self.assertEqual(self._poly(points=pts, pen=True), pts)
+
+    def test_pen_closing_point_dropped(self):
+        ring = [[100, 100], [300, 100], [300, 260], [100, 260], [100, 100]]
+        self.assertEqual(len(self._poly(points=ring, pen=True)), 4)
 
     def test_lasso_simplifies_collinear_jitter(self):
         pts = []
