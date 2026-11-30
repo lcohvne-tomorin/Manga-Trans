@@ -12,6 +12,8 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -114,10 +116,13 @@ class OcrReq(BaseModel):
 class AddBoxReq(BaseModel):
     dir: str
     name: str
-    x: int
-    y: int
-    w: int
-    h: int
+    x: int = 0
+    y: int = 0
+    w: int = 0
+    h: int = 0
+    # 套索补框：任意多边形顶点。给了就用它，x/y/w/h 被忽略。
+    # 用 float 收，内部统一取整——前端偶尔会传出小数，没必要为这个回 422。
+    points: list[list[float]] | None = None
 
 
 class ConfigReq(BaseModel):
@@ -323,6 +328,40 @@ def reocr(req: OcrReq):
     return {"text": text}
 
 
+def _resolve_add_polygon(req: AddBoxReq, img_w: int, img_h: int) -> list[list[int]]:
+    """补框请求 → 轮廓。套索取手画点集（抽稀+简化），否则用矩形四角。"""
+    raw = [p for p in (req.points or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
+    if len(raw) >= 3:
+        if len(raw) > 2000:
+            raise HTTPException(400, "套索点数过多，请重新圈选")
+        clean: list[list[int]] = []
+        for p in raw:
+            x = max(0, min(img_w - 1, int(p[0])))
+            y = max(0, min(img_h - 1, int(p[1])))
+            # 手抖产生的相邻重复点没有信息量，先压掉
+            if clean and abs(x - clean[-1][0]) + abs(y - clean[-1][1]) < 2:
+                continue
+            clean.append([x, y])
+        if (len(clean) >= 4
+                and abs(clean[0][0] - clean[-1][0]) + abs(clean[0][1] - clean[-1][1]) < 3):
+            clean.pop()  # 套索首尾重合（画满一圈才松手）
+        if len(clean) < 3:
+            raise HTTPException(400, "套索轨迹太短，请重新圈选")
+        # 手画的轮廓点很密，简化成十来个折点：擦除/排版都不需要像素级顶点，
+        # 存进 JSON 也更好读。approxPolyDP 只会从原顶点里挑，不会造新点。
+        arr = np.array(clean, dtype=np.int32).reshape(-1, 1, 2)
+        peri = float(cv2.arcLength(arr, True))
+        eps = max(1.5, peri * 0.004)
+        approx = cv2.approxPolyDP(arr, eps, True).reshape(-1, 2).tolist()
+        pts = approx if len(approx) >= 3 else clean
+        return [[int(a), int(b)] for a, b in pts]
+
+    x, y, w, h = int(req.x), int(req.y), int(req.w), int(req.h)
+    if w <= 0 or h <= 0:
+        raise HTTPException(400, "补框尺寸无效")
+    return [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+
+
 @app.post("/api/page/addbox")
 def add_box(req: AddBoxReq):
     _assert_idle("补框")
@@ -332,8 +371,16 @@ def add_box(req: AddBoxReq):
         raise HTTPException(404, "页面未初始化")
     cfg = cfg_mod.load_config()
     rcfg = cfg.get("render", {})
-    poly = [[req.x, req.y], [req.x + req.w, req.y], [req.x + req.w, req.y + req.h], [req.x, req.y + req.h]]
-    direction = "v" if (rcfg.get("direction") == "v" and req.h > req.w * 1.2) else "h"
+    img = det.load_image(str(src / req.name))
+    img_h, img_w = img.shape[:2]
+    poly = _resolve_add_polygon(req, img_w, img_h)
+
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    bw, bh = max(xs) - min(xs), max(ys) - min(ys)
+    if bw < 6 or bh < 6:
+        raise HTTPException(400, "补框太小了，请重新圈选")
+    direction = "v" if (rcfg.get("direction") == "v" and bh > bw * 1.2) else "h"
     box = TextBox(
         id=doc.next_id(),
         polygon=poly,
@@ -345,7 +392,6 @@ def add_box(req: AddBoxReq):
             inset=float(rcfg.get("inset", 0.10)),
         ),
     )
-    img = det.load_image(str(src / req.name))
     try:
         crop = ocr_mod.crop_text_region(img, poly)
         box.src_text = ocr_mod.get_engine(doc.lang or "ja").recognize(crop).strip()

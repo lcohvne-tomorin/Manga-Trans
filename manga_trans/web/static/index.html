@@ -17,7 +17,7 @@
         </svg>
       </span>
       <span class="brand-name">Manga-Trans</span>
-      <span class="brand-ver" id="brandVer" title="当前版本（版本号规则见 CHANGELOG.md）">v1.4.1</span>
+      <span class="brand-ver" id="brandVer" title="当前版本（版本号规则见 CHANGELOG.md）">v1.5.0</span>
     </div>
 
     <div class="pathbox">
@@ -199,7 +199,7 @@
       </div>
 
       <div class="toolbar-group">
-        <button class="btn sm" id="btnAddBox" type="button" title="在图上拖出一个矩形，补上漏检文字（快捷键 N）">
+        <button class="btn sm" id="btnAddBox" type="button" title="补上漏检文字：矩形拖框，或切到套索沿轮廓圈选（快捷键 N / L）">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
           </svg>
@@ -218,7 +218,11 @@
 
     <div class="canvas-wrap" id="canvasWrap">
       <div class="add-banner" id="addBoxBanner" hidden>
-        <span>补框模式：在图片上按住鼠标左键拖拽框选文字区域</span>
+        <div class="seg seg-sm" id="addShapeSeg" role="group" aria-label="补框方式">
+          <button type="button" class="segbtn" data-shape="rect" title="按住左键拖出一个矩形">矩形</button>
+          <button type="button" class="segbtn" data-shape="lasso" title="按住左键沿文字轮廓圈一圈，松手自动闭合">套索</button>
+        </div>
+        <span id="addBoxHint">按住左键拖出矩形</span>
         <button type="button" class="btn-mini" id="btnCancelAdd">退出 (Esc)</button>
       </div>
 
@@ -659,6 +663,7 @@
     <div class="shortcuts-body">
       <div class="shortcut-grid">
         <div class="sc-item"><kbd>N</kbd><span>开启 / 退出补框模式</span></div>
+        <div class="sc-item"><kbd>L</kbd><span>用套索补框（沿文字轮廓圈选）</span></div>
         <div class="sc-item"><kbd>E</kbd><span>切换当前框「处理 / 跳过」</span></div>
         <div class="sc-item"><kbd>H</kbd><span>显示 / 隐藏框线覆盖层</span></div>
         <div class="sc-item"><kbd>按住 Space</kbd><span>临时对比原图</span></div>

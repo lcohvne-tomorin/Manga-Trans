@@ -272,6 +272,78 @@ class VerticalPunctuationTest(unittest.TestCase):
         self.assertGreater(box[3] - box[1], (box[2] - box[0]) * 3)
 
 
+class AddBoxPolygonTest(unittest.TestCase):
+    """补框轮廓：矩形与套索（手绘点集）都要变成可用的 polygon。"""
+
+    def _req(self, **kw):
+        from manga_trans.web.app import AddBoxReq
+
+        return AddBoxReq(dir="C:/x", name="a.jpg", **kw)
+
+    def _poly(self, **kw):
+        from manga_trans.web.app import _resolve_add_polygon
+
+        return _resolve_add_polygon(self._req(**kw), 400, 300)
+
+    def test_rect_request_makes_four_corners(self):
+        self.assertEqual(
+            self._poly(x=10, y=20, w=100, h=60),
+            [[10, 20], [110, 20], [110, 80], [10, 80]],
+        )
+
+    def test_lasso_simplifies_collinear_jitter(self):
+        pts = []
+        for i in range(30):
+            pts.append([100 + i * 5, 100])
+        for i in range(30):
+            pts.append([250, 100 + i * 5])
+        for i in range(30):
+            pts.append([250 - i * 5, 250])
+        for i in range(30):
+            pts.append([100, 250 - i * 5])
+        poly = self._poly(points=pts)
+        # 每条边都是共线点，简化后应只剩四个角
+        self.assertEqual(sorted(poly), sorted([[100, 100], [250, 100], [250, 250], [100, 250]]))
+
+    def test_lasso_keeps_concave_shape(self):
+        # L 形：外接框是正方形，实际只占 3/4。不能被简化成凸包/外接矩形。
+        pts = [[100, 100], [200, 100], [200, 150], [150, 150], [150, 200], [100, 200]]
+        poly = self._poly(points=pts)
+        self.assertEqual(sorted(poly), sorted(pts))
+
+    def test_lasso_closing_point_dropped(self):
+        ring = [[100, 100], [300, 100], [300, 260], [100, 260], [100, 100]]
+        self.assertEqual(len(self._poly(points=ring)), 4)
+
+    def test_lasso_points_are_clamped_into_image(self):
+        poly = self._poly(points=[[-80, -80], [900, 20], [200, 900]])
+        for x, y in poly:
+            self.assertTrue(0 <= x < 400, f"x={x} 越界")
+            self.assertTrue(0 <= y < 300, f"y={y} 越界")
+
+    def test_lasso_too_few_points_rejected(self):
+        from fastapi import HTTPException
+
+        with self.assertRaises(HTTPException) as cm:
+            self._poly(points=[[10, 10], [30, 30]])
+        self.assertEqual(cm.exception.status_code, 400)
+
+    def test_lasso_point_flood_rejected(self):
+        from fastapi import HTTPException
+
+        flood = [[i % 400, i % 300] for i in range(2100)]
+        with self.assertRaises(HTTPException) as cm:
+            self._poly(points=flood)
+        self.assertEqual(cm.exception.status_code, 400)
+
+    def test_rect_zero_size_rejected(self):
+        from fastapi import HTTPException
+
+        with self.assertRaises(HTTPException) as cm:
+            self._poly(x=5, y=5, w=0, h=30)
+        self.assertEqual(cm.exception.status_code, 400)
+
+
 class ConfigTest(unittest.TestCase):
     def test_atomic_write_text(self):
         with tempfile.TemporaryDirectory() as d:

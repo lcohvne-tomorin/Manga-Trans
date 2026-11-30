@@ -20,6 +20,7 @@ const S = {
   showOverlay: true,
   sel: null,
   addMode: false,
+  addShape: (() => { try { return localStorage.getItem("mt.addShape") === "lasso" ? "lasso" : "rect"; } catch (e) { return "rect"; } })(),
   fonts: [],
   cfg: null,
   outVersion: 0,
@@ -1298,12 +1299,24 @@ function waitJob(onDone) {
 
 /* ------------------------------------------------------------------ 补框与画布平移 */
 
+let addBoxAbort = null;
+
+function polyArea(pts) {
+  let s = 0;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    s += pts[j][0] * pts[i][1] - pts[i][0] * pts[j][1];
+  }
+  return Math.abs(s / 2);
+}
+
 function setupAddBox() {
   const svg = $("overlay");
   const canvas = $("canvas");
-  let start = null;
-  let ghost = null;
-  let dimText = null;
+  let start = null;      // 矩形起点
+  let ghost = null;      // 矩形预览
+  let lassoPts = null;   // 套索轨迹（文档坐标）
+  let lassoEl = null;    // 套索预览折线
+  let dimText = null;    // 跟着鼠标的尺寸/点数
 
   function toDoc(e) {
     const r = canvas.getBoundingClientRect();
@@ -1313,27 +1326,79 @@ function setupAddBox() {
     ];
   }
 
+  function dim(text, x, y) {
+    if (!dimText) return;
+    dimText.setAttribute("x", x + 4);
+    dimText.setAttribute("y", Math.max(16, y - 6));
+    dimText.textContent = text;
+  }
+
+  function abort() {
+    start = null;
+    lassoPts = null;
+    if (ghost) { ghost.remove(); ghost = null; }
+    if (lassoEl) { lassoEl.remove(); lassoEl = null; }
+    if (dimText) { dimText.remove(); dimText = null; }
+  }
+  addBoxAbort = abort;
+
+  async function submit(payload) {
+    try {
+      const r = await api("/api/page/addbox", Object.assign({ dir: S.dir, name: S.cur }, payload));
+      S.doc = r.doc;
+      if (r.areas) S.areas = r.areas;
+      syncCurrentPageMeta();
+      renderPageList();
+      setAddMode(false);
+      selectBox(r.box.id);
+      toast(`已补框 #${r.box.id}`, "done");
+    } catch (err) {
+      toast(String(err.message), "error");
+    }
+  }
+
   canvas.addEventListener("mousedown", (e) => {
     if (e.button !== 0 || !S.addMode || !S.doc) return;
     const [x, y] = toDoc(e);
-    start = [x, y];
     const ns = "http://www.w3.org/2000/svg";
-    ghost = document.createElementNS(ns, "rect");
-    ghost.setAttribute("class", "ghost");
-    ghost.setAttribute("x", x);
-    ghost.setAttribute("y", y);
-    ghost.setAttribute("width", 0);
-    ghost.setAttribute("height", 0);
-    svg.appendChild(ghost);
-
     dimText = document.createElementNS(ns, "text");
     dimText.setAttribute("class", "lbl");
     dimText.style.fontSize = Math.max(12, Math.round(S.doc.width / 68)) + "px";
     svg.appendChild(dimText);
+
+    if (S.addShape === "lasso") {
+      lassoPts = [[x, y]];
+      lassoEl = document.createElementNS(ns, "polyline");
+      lassoEl.setAttribute("class", "ghost lasso");
+      lassoEl.setAttribute("points", `${x},${y}`);
+      svg.appendChild(lassoEl);
+      dim("松开完成圈选", x, y);
+    } else {
+      start = [x, y];
+      ghost = document.createElementNS(ns, "rect");
+      ghost.setAttribute("class", "ghost");
+      ghost.setAttribute("x", x);
+      ghost.setAttribute("y", y);
+      ghost.setAttribute("width", 0);
+      ghost.setAttribute("height", 0);
+      svg.appendChild(ghost);
+    }
     e.preventDefault();
   });
 
   window.addEventListener("mousemove", (e) => {
+    if (lassoPts && lassoEl) {
+      const [x, y] = toDoc(e);
+      const last = lassoPts[lassoPts.length - 1];
+      // 屏幕约 2~3px 采一个点：够贴合手绘，又不至于存上千个顶点
+      const step = Math.max(2, (S.doc.width || 900) / 420);
+      if (Math.hypot(x - last[0], y - last[1]) >= step && lassoPts.length < 2000) {
+        lassoPts.push([x, y]);
+        lassoEl.setAttribute("points", lassoPts.map((p) => p.join(",")).join(" "));
+      }
+      dim(`${lassoPts.length} 点`, x, y);
+      return;
+    }
     if (!start || !ghost) return;
     const [x, y] = toDoc(e);
     const x0 = Math.min(x, start[0]);
@@ -1344,14 +1409,25 @@ function setupAddBox() {
     ghost.setAttribute("y", y0);
     ghost.setAttribute("width", w);
     ghost.setAttribute("height", h);
-    if (dimText) {
-      dimText.setAttribute("x", x0 + 4);
-      dimText.setAttribute("y", Math.max(16, y0 - 6));
-      dimText.textContent = `${w} × ${h}`;
-    }
+    dim(`${w} × ${h}`, x0, y0);
   });
 
   window.addEventListener("mouseup", async (e) => {
+    if (lassoPts) {
+      const pts = lassoPts;
+      const wasAdd = S.addMode;
+      lassoPts = null;
+      if (lassoEl) { lassoEl.remove(); lassoEl = null; }
+      if (dimText) { dimText.remove(); dimText = null; }
+      if (!wasAdd) return;
+      // 少于 3 点、或面积不到 8×8，都当误触
+      if (pts.length < 3 || polyArea(pts) < 64) {
+        toast("套索圈得太小：按住左键沿文字轮廓转一圈再松手", "error");
+        return;
+      }
+      await submit({ points: pts });
+      return;
+    }
     if (!start || !ghost) return;
     const [x, y] = toDoc(e);
     const x0 = Math.min(x, start[0]);
@@ -1365,28 +1441,33 @@ function setupAddBox() {
     const wasAdd = S.addMode;
     start = null;
     if (w < 8 || h < 8 || !wasAdd) return;
-    try {
-      const r = await api("/api/page/addbox", { dir: S.dir, name: S.cur, x: x0, y: y0, w, h });
-      S.doc = r.doc;
-      if (r.areas) S.areas = r.areas;
-      syncCurrentPageMeta();
-      renderPageList();
-      setAddMode(false);
-      selectBox(r.box.id);
-      toast(`已补框 #${r.box.id}`, "done");
-    } catch (err) {
-      toast(String(err.message), "error");
-    }
+    await submit({ x: x0, y: y0, w, h });
   });
 }
 
-function setAddMode(on) {
+function setAddMode(on, shape) {
+  if (shape) setAddShape(shape);
   S.addMode = !!on && !!S.doc;
+  if (!S.addMode && addBoxAbort) addBoxAbort();
   $("btnAddBox").classList.toggle("primary", S.addMode);
   $("addBoxBanner").hidden = !S.addMode;
   $("canvas").style.cursor = S.addMode ? "crosshair" : "";
   $("overlay").classList.toggle("overlay-hidden", !S.showOverlay && !S.addMode);
   drawOverlay();
+}
+
+function setAddShape(shape) {
+  S.addShape = shape === "lasso" ? "lasso" : "rect";
+  try { localStorage.setItem("mt.addShape", S.addShape); } catch (e) { /* 隐私模式写不进去就算了 */ }
+  document.querySelectorAll("#addShapeSeg .segbtn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.shape === S.addShape);
+  });
+  const hint = $("addBoxHint");
+  if (hint) {
+    hint.textContent = S.addShape === "lasso"
+      ? "按住左键沿文字轮廓圈一圈，松手自动闭合"
+      : "按住左键拖出矩形";
+  }
 }
 
 function setupViewportInteractions() {
@@ -1794,6 +1875,13 @@ function bind() {
   $("btnTranslatePage").onclick = translateCurrent;
   $("btnAddBox").onclick = () => setAddMode(!S.addMode);
   $("btnCancelAdd").onclick = () => setAddMode(false);
+  $("addShapeSeg").onclick = (e) => {
+    const b = e.target.closest("[data-shape]");
+    if (!b) return;
+    setAddShape(b.dataset.shape);
+    if (addBoxAbort) addBoxAbort(); // 拖到一半切模式，把半截轨迹清掉
+  };
+  setAddShape(S.addShape);
 
   // 右栏概览动作
   $("btnPageDirH").onclick = () => applyDirectionAll("h");
@@ -2030,7 +2118,14 @@ function bind() {
     if (k === "n") {
       e.preventDefault();
       setAddMode(!S.addMode);
-      toast(S.addMode ? "已进入补框模式：在图上拖出矩形（Esc 退出）" : "已退出补框模式");
+      toast(S.addMode
+        ? (S.addShape === "lasso" ? "已进入套索补框：沿文字轮廓圈一圈（Esc 退出）" : "已进入补框模式：在图上拖出矩形（Esc 退出）")
+        : "已退出补框模式");
+    } else if (k === "l") {
+      e.preventDefault();
+      const quit = S.addMode && S.addShape === "lasso";
+      setAddMode(!quit, "lasso");
+      toast(quit ? "已退出补框模式" : "已进入套索补框：沿文字轮廓圈一圈（Esc 退出）");
     } else if (k === "e") {
       if (!S.doc || S.sel == null) return;
       e.preventDefault();

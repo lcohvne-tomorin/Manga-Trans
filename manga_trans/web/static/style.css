@@ -1101,6 +1101,14 @@ kbd {
   vector-effect: non-scaling-stroke;
 }
 
+/* 套索正在勾轮廓：虚线，松手后由后端简化成折线多边形 */
+.canvas svg .ghost.lasso {
+  fill: rgba(91, 140, 255, 0.10);
+  stroke-dasharray: 7 4;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
 .canvas svg .tarea {
   fill: rgba(245, 158, 11, 0.08);
   stroke: #f59e0b;
