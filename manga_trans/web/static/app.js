@@ -2108,9 +2108,11 @@ function bind() {
 
     if (typing || anyModalOpen || e.ctrlKey || e.metaKey || e.altKey) return;
 
-    if (e.code === "Space" && S.doc && S.outExists && !S.peeking) {
+    // 空格：按住看原图/成图。要吞掉默认行为——长按会连续触发 keydown，
+    // 只要有一次没 preventDefault，浏览器就会把页面往下滚一屏。
+    if (e.code === "Space") {
       e.preventDefault();
-      startPeek();
+      if (!e.repeat && S.doc && S.outExists && !S.peeking) startPeek();
       return;
     }
 
@@ -2165,8 +2167,17 @@ function bind() {
   });
 
   document.addEventListener("keyup", (e) => {
-    if (e.code === "Space" && S.peeking) endPeek();
+    if (e.code !== "Space") return;
+    // 焦点停在按钮上时，Space 抬起还会顺手 click 一次（比如又点了一遍「适应」）
+    const t = e.target;
+    const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" ||
+      t.tagName === "SELECT" || t.isContentEditable);
+    if (!typing) e.preventDefault();
+    if (S.peeking) endPeek();
   });
+
+  // 按住空格的时候切走窗口，keyup 收不到，预览会一直卡在另一张图上
+  window.addEventListener("blur", () => { if (S.peeking) endPeek(); });
 
   setupAddBox();
   setupViewportInteractions();

@@ -1125,16 +1125,8 @@ kbd {
   vector-effect: non-scaling-stroke;
 }
 
-/* Zoom HUD */
+/* Zoom HUD —— 相对 .viewer（不滚动的面板）定位，滚动/放大都不动 */
 .zoom-hud {
-  position: fixed;
-  bottom: 16px;
-  left: 50%;
-  transform: translateX(-50%);
-  /* Keep centered relative to viewer via absolute inside viewer instead */
-}
-
-.viewer .zoom-hud {
   position: absolute;
   bottom: 16px;
   left: 50%;

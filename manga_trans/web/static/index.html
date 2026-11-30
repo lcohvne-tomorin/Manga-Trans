@@ -17,7 +17,7 @@
         </svg>
       </span>
       <span class="brand-name">Manga-Trans</span>
-      <span class="brand-ver" id="brandVer" title="当前版本（版本号规则见 CHANGELOG.md）">v1.5.0</span>
+      <span class="brand-ver" id="brandVer" title="当前版本（版本号规则见 CHANGELOG.md）">v1.5.1</span>
     </div>
 
     <div class="pathbox">
@@ -251,16 +251,17 @@
         <img id="pageImg" alt="漫画页面">
         <svg id="overlay" xmlns="http://www.w3.org/2000/svg"></svg>
       </div>
+    </div>
 
-      <div class="zoom-hud" id="zoomHud" hidden>
-        <button type="button" class="hud-btn" id="btnZoomFit" title="自适应画布 (0)">适应</button>
-        <div class="hud-sep"></div>
-        <button type="button" class="hud-btn" id="btnZoomOut" title="缩小 (-)">−</button>
-        <span class="hud-val" id="zoomLabel">100%</span>
-        <button type="button" class="hud-btn" id="btnZoomIn" title="放大 (+)">+</button>
-        <div class="hud-sep"></div>
-        <button type="button" class="hud-btn" id="btnZoom100" title="原始像素 1:1">1:1</button>
-      </div>
+    <!-- 缩放条挂在 .viewer 上（不是可滚动的 .canvas-wrap），放大后也不会跟着内容跑掉 -->
+    <div class="zoom-hud" id="zoomHud" hidden>
+      <button type="button" class="hud-btn" id="btnZoomFit" title="自适应画布 (0)">适应</button>
+      <div class="hud-sep"></div>
+      <button type="button" class="hud-btn" id="btnZoomOut" title="缩小 (-)">−</button>
+      <span class="hud-val" id="zoomLabel">100%</span>
+      <button type="button" class="hud-btn" id="btnZoomIn" title="放大 (+)">+</button>
+      <div class="hud-sep"></div>
+      <button type="button" class="hud-btn" id="btnZoom100" title="原始像素 1:1">1:1</button>
     </div>
   </section>
 
