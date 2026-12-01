@@ -1353,6 +1353,20 @@ kbd {
   color: var(--muted);
 }
 
+/* 页面级提示（比如「未检测到任何文字区域」）。以前这些只写在 JSON 里，界面上看不到。 */
+.overview-warn {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--warn-soft);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
 .overview-actions {
   display: flex;
   flex-wrap: wrap;

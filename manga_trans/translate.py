@@ -22,7 +22,8 @@ SYSTEM_PROMPT = """你是资深的漫画汉化组翻译。把日文或英文漫�
 - 人名、绰号、招式名必须在整批里完全一致；不确定就音译并保持统一。
 - 不添加原文没有的信息，不做解释性扩写。
 - 标点用中文标点。原文里的「……」保留为「……」。
-- 如果某条是无法翻译的拟声词/符号，原样返回原文。"""
+- 如果某条是无法翻译的拟声词/符号，原样返回原文。
+- 输入里的 glossary（术语表）和 context（邻近对白）只是参考资料，不要翻译、不要出现在输出里。"""
 
 GLOSSARY_PROMPT = """你是漫画汉化组的术语校对。下面是一话漫画里的全部对白（含前后顺序）。
 
@@ -44,13 +45,18 @@ def _extract_json(text: str) -> Any:
         return json.loads(text)
     except Exception:
         pass
-    for pat in (r"\{[\s\S]*\}", r"\[[\s\S]*\]"):
-        m = re.search(pat, text)
-        if m:
-            try:
-                return json.loads(m.group(0))
-            except Exception:
-                continue
+    # 以前用贪婪正则 \{[\s\S]*\}：模型在 JSON 后补一句「以上是翻译结果 {备注}」时，
+    # 正则会把尾巴一起吞进去，json.loads 必然失败。改成从第一个 { / [ 起
+    # raw_decode 出一个完整值就收手，后面的解释文字一概不管。
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch not in "{[":
+            continue
+        try:
+            obj, _end = dec.raw_decode(text[i:])
+            return obj
+        except ValueError:
+            continue
     raise TranslateError("模型返回的不是合法 JSON")
 
 
@@ -110,6 +116,26 @@ class Translator:
         except Exception:
             return []
 
+    # ------------------------------------------------------------ 请求体
+    @staticmethod
+    def _user_message(rows: list[dict], glossary: list[dict], context: str) -> str:
+        """一次请求的 user 消息：术语表和上下文都放进同一个 JSON。
+
+        以前是把 `json.dumps({"items":...})` 后面再拼两段中文文本块。要求模型
+        「只输出 JSON」，却先给它看非 JSON 的前缀/后缀——强模型扛得住，本地跑的
+        7B 会把「【术语表】」也当成待翻内容。mock 服务靠 split("\\n\\n")[0] 绕开，
+        恰好说明结构不干净。
+        """
+        body: dict[str, Any] = {"items": rows}
+        if glossary:
+            body["glossary"] = [{"src": g["src"], "zh": g["zh"]} for g in glossary]
+        if context.strip():
+            body["context"] = {
+                "note": "同页邻近对白，仅供理解上下文、统一人名与语气；不要翻译、不要输出这些行",
+                "lines": [ln.strip() for ln in context.strip().splitlines() if ln.strip()],
+            }
+        return json.dumps(body, ensure_ascii=False)
+
     # ------------------------------------------------------------ 主入口
     def translate(self, items: list[dict], glossary: list[dict] | None = None,
                   should_stop: Any = None, context: str = "") -> tuple[dict[int, str], list[str]]:
@@ -129,16 +155,6 @@ class Translator:
         # 只认自己送进去的 id：模型偶尔会把上下文行也编个号返回，
         # 批处理时那个号可能正好撞上另一个框，静默写错译文比丢掉更难查。
         want = {it["id"] for it in items}
-        gtxt = ""
-        if glossary:
-            gtxt = "\n\n【已确定的术语表，必须严格沿用】\n" + "\n".join(
-                f"{g['src']} → {g['zh']}" for g in glossary
-            )
-        ctxt = ""
-        if context.strip():
-            # 这些行没有 id，模型不会当成待翻条目；再明说一遍，防止它自作多情地补译
-            ctxt = ("\n\n【本页邻近对白，仅供理解上下文、统一人名与语气】\n"
-                    "不要翻译、不要输出这些行：\n" + context.strip())
 
         for start in range(0, len(items), self.chunk_size):
             if should_stop and should_stop():
@@ -154,7 +170,7 @@ class Translator:
                 }
                 for it in chunk
             ]
-            user = json.dumps({"items": payload}, ensure_ascii=False) + gtxt + ctxt
+            user = self._user_message(payload, glossary, context)
             try:
                 raw = self._chat(SYSTEM_PROMPT, user)
                 data = _extract_json(raw)
@@ -181,7 +197,8 @@ class Translator:
                     try:
                         raw = self._chat(
                             SYSTEM_PROMPT,
-                            json.dumps({"items": [{"id": it["id"], "src": it["text"]}]}, ensure_ascii=False) + gtxt + ctxt,
+                            self._user_message([{"id": it["id"], "src": it["text"]}],
+                                               glossary, context),
                         )
                         data = _extract_json(raw)
                         got = data.get("items") if isinstance(data, dict) else data

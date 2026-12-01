@@ -1,8 +1,9 @@
 # 已知问题
 
-> 基线版本 **v1.4.0**。记录当前版本中**已确认存在但尚未修复**的问题。
-> 最近一次全面审计：2026-11-29（无头浏览器实际驱动界面 + 后端接口验证，非静态阅读）。
-> 2026-11-30 的 v1.4.0 已清掉当时全部 P0/P1/P2，明细见文末「已修复」。
+> 基线版本 **v1.11.0**（提交见 git log）。记录当前版本中**已确认存在但尚未修复**的问题。
+> 最近一次全面审计：2026-12-01（逐文件静态阅读 + 81 个单测全绿 + 6 套无头浏览器端到端脚本）。
+> 上上次：2026-11-30（v1.10.1 的 close_gap 修复）。2026-12-01 这一轮捞出的 17 条已在 v1.11.0 全部清掉，明细见文末「已修复」。
+> 条目标注「实测」表示有脚本复现；「推理」表示从代码路径推出、尚未实际触发。
 > 修复后请把条目移到文末「已修复」并注明版本。
 
 ## 严重度定义
@@ -19,6 +20,8 @@
 
 （暂无）
 
+留下的已知边界见「已排除的疑似问题」与 README 的「已知的边界」两节，那些是设计取舍，不是缺陷。
+
 ---
 
 ## 已排除的疑似问题
@@ -33,10 +36,41 @@
 | 页面列表黄点但输出目录有文件 | 设计如此。无译文页复制原图以保证不缺页，黄点表示"尚未翻译" |
 | 控制台无报错但功能没反应 | 已修。`addEventListener("input", applyEditor)` 把 Event 当 `silent` 参数传，需包一层 `() => applyEditor()` |
 | 原图副本的输出时间戳比源文件还早 | 已修（1.4.0）。`copy2` 会连 mtime 一起继承，已改为复制后重置为当前时间 |
+| 擦除 `uniform` 判定会不会把浅色网点气泡刷成死白（2026-12-01） | **实测不会**。只要框里有文字，`luma.std()` 就被笔画撑到 50 左右，永远走 inpaint；4 组不同密度的网点点数在擦除后都保留 ≥ 97% |
+| `/api/config` 把明文 key 回传给前端（2026-12-01） | 设计如此：用户要能在设置里看到/改自己的 key |
+| `copy_original` 用 `copy2` 又 `utime`（2026-12-01） | 故意：保留属性但重置 mtime 触发前端缓存失效 |
+| `list_images` 不递归子目录（2026-12-01） | README 已声明"只能吃图片目录" |
+| `tests/` 没有 web 层测试（2026-12-01） | 已补（v1.11.0）：保存乐观锁、OCR 忙碌守卫、批量任务页级隔离三条走 `TestClient`；其余仍靠无头浏览器脚本 |
+| `setup.bat` 用 `--system-site-packages`（2026-12-01） | 故意：复用系统已装的 PyTorch，省 2GB |
+| `requirements.txt` 不锁大版本（2026-12-01） | 注释已说明 transformers 4.x/5.x 都能跑，ocr.py 有键名兼容层 |
 
 ---
 
 ## 已修复
+
+### 2026-12-01 · v1.11.0：审计 17 条一次清完（原 P0×1 / P1×5 / P2×11）
+
+| 原编号 | 问题 | 修法与验证 |
+|---|---|---|
+| P0-1 | 批量任务识别 / 嵌字循环没有页级隔离，一页坏数据让**整本书停摆** | 三个循环各包 `try/except`（`_Cancelled` 照常上抛），失败页记 `JOB.warnings` 后 `continue`，收尾给「完成，但 N 页失败」。单测 `JobPageIsolationTest`：3 页里第 2 页抛 `OSError`，断言第 3 页仍被处理、`failed=1`、状态为「完成」 |
+| P1-1 | `is_sfx` 把 `ダメ` `バカ` `ウソ` `ハイ` `ヤダ` 判成拟声词，气泡不翻 | 删掉「全片假名 2~4 字」兜底，改成「片假名两字叠用」正则；YAML 里移出 `あっ` `えっ` `はっ`。单测 `SfxDialogueTest` 6 条 |
+| P1-2 | 翻译 warnings 广播进每一页 JSON，界面从不读 | 批次级消息只留在任务日志；页面自己的 warnings 改在右栏概览显示。`ui_save_guard` 实测提示条可见 |
+| P1-3 | 切页不检查 `S.dirty`，未保存改动静默丢失 | `loadPage` 先 `saveDoc()` 再切页，失败就停在原页；409 时弹「这一页在别处被改过」。`ui_save_guard` 实测：改完直接翻页，磁盘上是新值 |
+| P1-4 | `/api/page/ocr` 没挂 `_assert_idle`，前端不看 `saveDoc` 返回值 | 接口加守卫（任务中回 409），按钮加「识别中…」态并检查返回值。`WebBusyGuardTest` + 浏览器实测按钮能复原 |
+| P1-5 | `/api/page/save` 无条件覆盖，两窗口互相盖 | 加乐观锁：`updated_at` 比磁盘旧回 409，保存成功推进版本号。`WebSaveLockTest` 2 条 + 浏览器实测冲突弹窗 |
+| P2-1 | `inset=0` 被当「没填」回退 0.10 | `is not None` 判断；`layout()` 里那行死代码直接删了。`RenderInsetZeroTest` |
+| P2-2 | 拖文字区 / 半截钢笔跨页泄漏 window 监听 | `loadPage` 统一 `abortAreaDrag()` + `setAddMode(false)`。`ui_save_guard` 实测 ghost 不残留 |
+| P2-3 | 竖排在宽扁气泡里字号被压到 11px | 每列下限从 4 字放宽到 2 字（只对扁框生效，正常竖框仍顶 `max_font_size`）。实测 400×60 六字：11 → 22 |
+| P2-4 | README 写 v1.9.0、`index.html` 写 v1.5.1 | HTML 改 `{{VERSION}}`，由 `/` 注入 `__version__`；README 同步。只剩一份真值 |
+| P2-5 | 盘上还是 `close_gap=4`，1.10.1 的修复没生效 | `load_config` 一次性迁移：恰好等于旧宽松档 8 个值时改 2 并记 `data/config.log`。`LooseGapMigrationTest` 2 条 |
+| P2-6 | 前端 `DETECT_PRESETS` 与 `config.DEFAULTS` 各自维护 | 新增 `config.DETECT_TUNABLES`；测试直接解析 `app.js` 的完整预设对象逐键比对。`_js_presets()` |
+| P2-7 | 每个框 `layout()` 都 `discover_fonts()` 扫盘 | 按字体目录 `mtime_ns` 缓存，返回副本。`FontCacheTest` |
+| P2-8 | `_extract_json` 贪婪正则把 JSON 后面的解释一起吃进去 | 改 `json.JSONDecoder().raw_decode`，从第一个 `{`/`[` 解出一个值就收手。`TranslateJsonParseTest` 3 条 |
+| P2-9 | 术语表 / 上下文拼在 JSON 后面当散文 | 合成一个 JSON：`{items, glossary, context}`。`TranslatePayloadShapeTest` 2 条 |
+| P2-10 | 关窗文案吓人；复用实例不比对版本 | 文案改成「已完成的页会保留，正在翻的那一批会丢」；复用前比对 `/api/health` 的 version，不一致另起端口 |
+| P2-11 | 工作区卫生 | 清掉 `.start.log`（0 字节遗留）与四处 `__pycache__`；`.tmp/` 保留（都是可复跑的验证脚本，已被 `.gitignore` 覆盖） |
+
+**回归**：81 单测全绿；无头浏览器 8 套全 PASS —— `ui_save_guard`（新增 21 项）、`ui_retrans` 22、`ui_pen` 37、`ui_addbar` 20、`ui_detect_cfg` 33、`ui_symbols`、`shot_ovwarn`（深/浅两套截图）、`smoke_retrans_api`。
 
 ### 2026-11-30 · v1.4.0：删框 / 重识别不重渲染（原 P0 ×2）
 

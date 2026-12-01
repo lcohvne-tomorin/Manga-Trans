@@ -155,8 +155,12 @@ def translate_docs(src_dir: str | Path, docs: list[PageDoc], cfg: dict,
         b.status = "translated"
 
     for doc in docs:
-        doc.warnings.extend(w for w in warnings if w not in doc.warnings)
         store.save_page(src_dir, doc)
+    # 翻译失败是「批次级」的（第 N 批 120 条全挂），跟具体哪一页没关系。
+    # 以前把它 extend 进每一页的 warnings，50 页的书翻 3 批失败就在 50 份 JSON 里
+    # 各塞 3 条一模一样的话，而界面从来不读 doc.warnings——纯粹是往下沉垃圾，
+    # 而且重跑一次只增不减。这些消息走 translate_docs 的返回值，由调用方
+    # 记进任务日志（/api/job 的 warnings + log）。
     return result, warnings, glossary or []
 
 

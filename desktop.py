@@ -25,6 +25,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
+try:
+    from manga_trans import __version__ as APP_VERSION
+except Exception:          # 依赖还没装好时也要能弹窗报错，不能在这里崩
+    APP_VERSION = ""
+
 DEFAULT_PORT = 7863
 LOG_PATH = ROOT / "data" / "desktop.log"
 WEBVIEW2_DOWNLOAD = "https://developer.microsoft.com/microsoft-edge/webview2/"
@@ -267,7 +272,8 @@ def make_closing_guard(port: int):
     def on_closing():
         if job_running(port):
             ans = msgbox(
-                "还有任务在跑，现在退出会中断，并可能留下写到一半的页面数据。\n\n仍要退出吗？",
+                "还有任务在跑，现在退出会中断它：已完成的页会保留，"
+                "正在翻译的那一批会丢掉。\n\n仍要退出吗？",
                 "任务正在运行",
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
             )
@@ -396,7 +402,13 @@ def main() -> int:
 
     # 2) 端口：已有实例就复用，否则挑一个空闲的
     port = args.port
-    reuse = bool(health(port))
+    probe = health(port)
+    reuse = bool(probe)
+    if reuse and APP_VERSION and probe.get("version") and probe["version"] != APP_VERSION:
+        # 只看「端口上有没有服务」会踩坑：升级后没关旧窗口就双击 start.bat，
+        # 新窗口连到的是旧代码起的服务，用户以为升级了，跑的其实还是旧版。
+        log(f"端口 {port} 上是旧版本 {probe['version']}（当前 {APP_VERSION}），不复用，另起一个")
+        reuse = False
     if reuse:
         log(f"复用已在运行的实例：127.0.0.1:{port}")
     else:

@@ -23,6 +23,20 @@ from manga_trans import models, render, store
 from manga_trans.models import PageDoc, SchemaVersionError, Style, TextBox
 
 
+def _js_presets() -> dict:
+    """从 app.js 里解析出 DETECT_PRESETS 三档，返回 {档名: {参数: 数值}}。
+
+    直接在 JS 源码里读，避免测试里再抄一份数字——抄一份就等于没测。
+    """
+    js = (ROOT / "manga_trans" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    block = js.split("const DETECT_PRESETS = {", 1)[1].split("\n};", 1)[0]
+    out = {}
+    for m in re.finditer(r"(\w+):\s*\{([^}]*)\}", block):
+        name, body = m.group(1), m.group(2)
+        out[name] = {k: float(v) for k, v in re.findall(r"(\w+):\s*(-?[\d.]+)", body)}
+    return out
+
+
 def _doc() -> PageDoc:
     box = TextBox(
         id=3,
@@ -684,15 +698,16 @@ class DetectTuningTest(unittest.TestCase):
         self.assertEqual(len(plain), len(detect.detect_page(img, cfg_mod.DEFAULTS["detect"], trace=[])))
 
     def test_defaults_are_the_standard_preset(self):
-        """前端「标准」档写死的数字必须和 DEFAULTS 一致，否则一开面板就显示错档。"""
-        # 与 app.js 的 DETECT_PRESETS.normal 对应
-        expect = {
-            "min_luma": 165, "max_area_ratio": 0.20, "min_stroke_area": 15,
-            "close_gap": 2, "min_circularity": 0.60, "min_charlike": 2,
-            "max_line_ink": 0.35, "min_fill": 0.50,
-        }
+        """前端「标准」档的 8 个数字必须和 DEFAULTS 逐个相等。
+
+        以前这里只硬编码了 8 个数字去比 DEFAULTS，等于自己跟自己比，
+        根本没读 app.js——改一处忘另一处，面板一打开就显示「自定义」。
+        """
+        normal = _js_presets()["normal"]
         d = cfg_mod.DEFAULTS["detect"]
-        for k, v in expect.items():
+        self.assertEqual(sorted(normal), sorted(cfg_mod.DETECT_TUNABLES),
+                         "预设的键集合和 config.DETECT_TUNABLES 不一致")
+        for k, v in normal.items():
             self.assertEqual(d[k], v, f"{k} 默认值与「标准」档不一致")
 
 
@@ -757,11 +772,247 @@ class DetectPanelStaticTest(unittest.TestCase):
         白区被切出深凹槽、圆度从 0.8 掉到 0.08，塞满字的气泡整块被判死。
         实测 990×1440 的页面：宽松档（gap=4）漏掉两个满是字的气泡，标准档（gap=2）反而检出。
         """
-        js = (ROOT / "manga_trans" / "web" / "static" / "app.js").read_text(encoding="utf-8")
-        block = js.split("const DETECT_PRESETS = {", 1)[1].split("};", 1)[0]
-        gaps = [float(x) for x in re.findall(r"close_gap:\s*([\d.]+)", block)]
-        self.assertEqual(len(gaps), 3, f"三档预设应各有一个 close_gap，实际 {gaps}")
-        self.assertLessEqual(max(gaps), 2, f"预设里的缺口闭运算过大：{gaps}")
+        presets = _js_presets()
+        self.assertEqual(sorted(presets), ["loose", "normal", "strict"], "三档预设应当各有一个")
+        gaps = {name: p["close_gap"] for name, p in presets.items()}
+        self.assertLessEqual(max(gaps.values()), 2, f"预设里的缺口闭运算过大：{gaps}")
+
+
+# ---------------------------------------------------------------- 2026-12-01 审计修复
+
+
+class SfxDialogueTest(unittest.TestCase):
+    """片假名喊话不是拟声词。以前「全片假名且 2~4 字」一律跳过，ダメ/バカ 全中招。"""
+
+    def test_katakana_dialogue_is_not_sfx(self):
+        for t in ("ダメ", "バカ", "ウソ", "ハイ", "ヤダ"):
+            self.assertFalse(store.is_sfx(t), f"{t} 是喊话，不该被当成拟声词跳过")
+
+    def test_real_sfx_still_skipped(self):
+        for t in ("ドキドキ", "ドドド", "ゴゴゴゴ", "バキバキ", "!!!", "……"):
+            self.assertTrue(store.is_sfx(t), f"{t} 是拟声词，应该跳过")
+
+    def test_kana_form_does_not_change_the_verdict(self):
+        """同一个词写平假名还是片假名，结论必须一致——以前取决于字形而不是语义。"""
+        for hira, kata in (("だめ", "ダメ"), ("うそ", "ウソ")):
+            self.assertEqual(store.is_sfx(hira), store.is_sfx(kata))
+
+
+class TranslateJsonParseTest(unittest.TestCase):
+    """模型在 JSON 后面补一句话时，不该让整批翻译全挂。"""
+
+    def test_trailing_prose_after_json_is_ignored(self):
+        from manga_trans import translate as tr_mod
+        raw = '{"items":[{"id":1,"zh":"晚安"}]}\n\n以上是翻译结果 {备注}'
+        self.assertEqual(tr_mod._extract_json(raw)["items"][0]["zh"], "晚安")
+
+    def test_fenced_block_still_parsed(self):
+        from manga_trans import translate as tr_mod
+        self.assertEqual(tr_mod._extract_json('```json\n{"items":[]}\n```'), {"items": []})
+
+    def test_garbage_raises(self):
+        from manga_trans import translate as tr_mod
+        with self.assertRaises(tr_mod.TranslateError):
+            tr_mod._extract_json("模型今天不想干活")
+
+
+class TranslatePayloadShapeTest(unittest.TestCase):
+    """术语表与上下文必须是同一个 JSON 里的字段，不能拼在 JSON 后面当散文。"""
+
+    def _user(self, **kw):
+        from manga_trans import translate as tr_mod
+        seen = {}
+
+        class Fake(tr_mod.Translator):
+            def _chat(self, system, user):
+                seen["user"] = user
+                return '{"items":[{"id":1,"zh":"早"}]}'
+
+        tr = Fake({"api": {"base_url": "http://local", "api_key": "sk-test", "model": "m"}})
+        tr.translate([{"id": 1, "text": "おはよう", "page": "p1.jpg"}], **kw)
+        return seen["user"]
+
+    def test_glossary_and_context_are_json_fields(self):
+        user = self._user(glossary=[{"src": "先生", "zh": "老师"}],
+                          context="- おはよう → 早上好")
+        body = json.loads(user)          # 整条 user 消息必须能直接 json.loads
+        self.assertEqual(body["items"][0]["src"], "おはよう")
+        self.assertEqual(body["glossary"][0]["zh"], "老师")
+        self.assertIn("不要翻译", body["context"]["note"])
+        self.assertNotIn("【", user, "不该再拼中文小标题当分隔")
+
+    def test_plain_items_payload_without_extras(self):
+        self.assertEqual(sorted(json.loads(self._user())), ["items"])
+
+
+class RenderInsetZeroTest(unittest.TestCase):
+    def test_zero_inset_is_not_treated_as_unset(self):
+        """边距填 0 是合法输入，不能因为 0 是 falsy 就退回全局 0.10。"""
+        cfg = json.loads(json.dumps(cfg_mod.DEFAULTS))
+        poly = [[0, 0], [400, 0], [400, 400], [0, 400]]
+        loose = render.area_for(Style(inset=0.10), poly, cfg)
+        tight = render.area_for(Style(inset=0.0), poly, cfg)
+        self.assertGreater(tight[2], loose[2])
+        self.assertGreater(tight[3], loose[3])
+
+
+class VerticalFlatBoxTest(unittest.TestCase):
+    def test_flat_box_keeps_readable_font(self):
+        """400×60 的扁框、6 字译文：以前竖排被压到 11px（横排 44），差 4 倍。"""
+        cfg = json.loads(json.dumps(cfg_mod.DEFAULTS))
+        poly = [[0, 0], [400, 0], [400, 60], [0, 60]]
+        out = render.layout("一二三四五六", poly, Style(direction="v"), cfg)
+        self.assertGreaterEqual(out["size"], 20, f"扁框竖排字号被压得太小：{out['size']}")
+
+    def test_tall_box_still_uses_max_size(self):
+        """正常竖长的气泡不受影响，仍旧顶到 max_font_size。"""
+        cfg = json.loads(json.dumps(cfg_mod.DEFAULTS))
+        poly = [[0, 0], [200, 0], [200, 600], [0, 600]]
+        out = render.layout("一二三四五六七八九十" * 2, poly, Style(direction="v"), cfg)
+        self.assertEqual(out["size"], cfg["render"]["max_font_size"])
+
+
+class FontCacheTest(unittest.TestCase):
+    def test_repeat_call_is_equal_and_returns_copies(self):
+        a = cfg_mod.discover_fonts()
+        b = cfg_mod.discover_fonts()
+        self.assertEqual(a, b)
+        if a:
+            a[0]["name"] = "__mutated__"
+            self.assertNotEqual(cfg_mod.discover_fonts()[0]["name"], "__mutated__",
+                                "缓存必须返回副本，别让调用方改坏它")
+
+
+class LooseGapMigrationTest(unittest.TestCase):
+    """旧「宽松」档的 close_gap=4 要自动改成 2，否则升级等于没升。"""
+
+    OLD = {"min_luma": 130, "max_area_ratio": 0.40, "min_stroke_area": 9, "close_gap": 4,
+           "min_circularity": 0.42, "min_charlike": 1, "max_line_ink": 0.55, "min_fill": 0.38}
+
+    def _run(self, detect: dict):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            p.write_text(json.dumps({"detect": detect}), encoding="utf-8")
+            old_path, old_flag = cfg_mod.CONFIG_PATH, cfg_mod._MIGRATE_DETECT_CHECKED
+            cfg_mod.CONFIG_PATH = p
+            cfg_mod._MIGRATE_DETECT_CHECKED = False
+            try:
+                cfg = cfg_mod.load_config()
+            finally:
+                cfg_mod.CONFIG_PATH = old_path
+                cfg_mod._MIGRATE_DETECT_CHECKED = old_flag
+            return cfg, json.loads(p.read_text(encoding="utf-8"))
+
+    def test_old_loose_preset_is_migrated(self):
+        cfg, saved = self._run(dict(self.OLD))
+        self.assertEqual(cfg["detect"]["close_gap"], 2)
+        self.assertEqual(saved["detect"]["close_gap"], 2)
+
+    def test_hand_tuned_config_is_left_alone(self):
+        detect = dict(self.OLD)
+        detect["min_luma"] = 200        # 用户自己调过，说明他知道自己在做什么
+        _, saved = self._run(detect)
+        self.assertEqual(saved["detect"]["close_gap"], 4)
+
+
+class WebSaveLockTest(unittest.TestCase):
+    """两个窗口编辑同一页：后写的不能被静默接受。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from fastapi.testclient import TestClient
+        from manga_trans.web.app import app
+        cls.client = TestClient(app)
+
+    @staticmethod
+    def _make(td: str) -> Path:
+        src = Path(td) / "src"
+        src.mkdir()
+        doc = PageDoc(page="p1.jpg", width=10, height=10, boxes=[])
+        doc.updated_at = 100.0
+        store.save_page(src, doc)
+        return src
+
+    @staticmethod
+    def _body(updated_at: float) -> dict:
+        return {"page": "p1.jpg", "width": 10, "height": 10, "boxes": [],
+                "updated_at": updated_at}
+
+    def test_stale_base_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = self._make(td)
+            r = self.client.post("/api/page/save",
+                                 json={"dir": str(src), "doc": self._body(50.0)})
+            self.assertEqual(r.status_code, 409, r.text)
+
+    def test_fresh_base_is_accepted_and_bumps_version(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = self._make(td)
+            r = self.client.post("/api/page/save",
+                                 json={"dir": str(src), "doc": self._body(100.0)})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertGreater(r.json()["updated_at"], 100.0)
+            saved = store.load_page(src, "p1.jpg")
+            self.assertGreater(saved.updated_at, 100.0, "磁盘上的版本号也要推进")
+
+
+class WebBusyGuardTest(unittest.TestCase):
+    def test_ocr_is_rejected_while_job_runs(self):
+        """批量任务在跑时不能再去排队抢 OCR 引擎，否则界面表现为「点了没反应」。"""
+        from fastapi.testclient import TestClient
+        from manga_trans.web import app as web
+        c = TestClient(web.app)
+        with web._JOB_LOCK:
+            web.JOB["running"] = True
+        try:
+            r = c.post("/api/page/ocr", json={"dir": ".", "name": "x.jpg", "box_id": 1})
+        finally:
+            with web._JOB_LOCK:
+                web.JOB["running"] = False
+        self.assertEqual(r.status_code, 409)
+
+
+class JobPageIsolationTest(unittest.TestCase):
+    """一页坏数据不该让整本书停摆。"""
+
+    def test_failed_page_does_not_stop_the_rest(self):
+        from PIL import Image
+        from manga_trans import pipeline as pl
+        from manga_trans.web import app as web
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            for n in ("01.png", "02.png", "03.png"):
+                Image.new("RGB", (40, 40), "white").save(src / n)
+
+            calls = []
+            real_prepare = pl.prepare_page
+
+            def fake_prepare(src_dir, name, cfg, force_detect=False):
+                calls.append(name)
+                if name == "02.png":
+                    raise OSError("图片被截断")
+                return PageDoc(page=name, width=40, height=40, boxes=[])
+
+            real_load_cfg = web.cfg_mod.load_config
+            pl.prepare_page = fake_prepare
+            web.cfg_mod.load_config = lambda: json.loads(json.dumps(cfg_mod.DEFAULTS))
+            try:
+                web.JOB.update(running=True, cancelled=False, stage="", done=0, total=0,
+                               message="", error="", log=[], warnings=[], failed=0)
+                web._STOP.clear()
+                web._run_job(web.RunReq(dir=str(src), mode="ocr"))
+            finally:
+                pl.prepare_page = real_prepare
+                web.cfg_mod.load_config = real_load_cfg
+                web._STOP.clear()
+
+            self.assertEqual(calls, ["01.png", "02.png", "03.png"], "坏页之后的页必须继续处理")
+            self.assertEqual(web.JOB["failed"], 1)
+            self.assertFalse(web.JOB["running"])
+            self.assertIn("02.png", " ".join(web.JOB["warnings"]))
+            self.assertIn("1 页失败", web.JOB["message"])
 
 
 if __name__ == "__main__":

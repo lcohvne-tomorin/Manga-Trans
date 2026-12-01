@@ -8,6 +8,7 @@ import base64
 import copy
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,14 @@ DEFAULTS: dict[str, Any] = {
         "bg_mode": "auto",
     },
 }
+
+# 设置面板「检测调参」里可调的 8 个参数，顺序即界面顺序。
+# 前端 app.js 的 DETECT_PRESETS / DETECT_FIELDS 是同一份数据的另一个副本，
+# 单测会拿这个元组去逐个键比对，任何一边漏改都会挂测试。
+DETECT_TUNABLES = (
+    "min_luma", "max_area_ratio", "min_stroke_area", "close_gap",
+    "min_circularity", "min_charlike", "max_line_ink", "min_fill",
+)
 
 
 def _deep_merge(base: dict, patch: dict) -> dict:
@@ -178,6 +187,50 @@ def _read_raw_config() -> dict[str, Any]:
 
 _LEGACY_KEY_CHECKED = False
 
+# v1.10.0 之前的「宽松」档就是这 8 个值。其中 close_gap=4 是错的：
+# 膨胀半径等于 gap，字块会跟气泡描边粘成一片，塞满字的气泡圆度从 0.8 掉到 0.08，
+# 整块被判掉——越「宽松」越漏。v1.10.1 把宽松档改成了 2，但用户盘上存的还是旧值，
+# 不主动点一下预设就永远不生效，等于升级了个寂寞。这里做一次性迁移。
+_OLD_LOOSE = {
+    "min_luma": 130, "max_area_ratio": 0.40, "min_stroke_area": 9, "close_gap": 4,
+    "min_circularity": 0.42, "min_charlike": 1, "max_line_ink": 0.55, "min_fill": 0.38,
+}
+
+_MIGRATE_DETECT_CHECKED = False
+
+
+def _migrate_loose_gap() -> None:
+    """把盘上恰好等于旧宽松档的配置里的 close_gap 从 4 改成 2。
+
+    只在「其余 7 个参数都和旧宽松档完全一致」时动手：用户自己手调过的话，
+    说明他知道自己在做什么，不要替他改。
+    """
+    global _MIGRATE_DETECT_CHECKED
+    if _MIGRATE_DETECT_CHECKED:
+        return
+    _MIGRATE_DETECT_CHECKED = True
+    raw = _read_raw_config()
+    det = raw.get("detect") if isinstance(raw, dict) else None
+    if not isinstance(det, dict):
+        return
+    try:
+        same = all(abs(float(det.get(k, _OLD_LOOSE[k])) - v) < 1e-9
+                   for k, v in _OLD_LOOSE.items())
+    except (TypeError, ValueError):
+        return
+    if not same:
+        return
+    det["close_gap"] = 2
+    try:
+        atomic_write_text(CONFIG_PATH, json.dumps(raw, ensure_ascii=False, indent=2))
+        log = DATA_DIR / "config.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 检测参数迁移："
+                    "旧「宽松」档 close_gap 4 → 2（gap=4 会让塞满字的气泡漏检）\n")
+    except Exception:
+        pass
+
 
 def _migrate_legacy_key() -> None:
     """旧版把 api_key 明文写在 config.json 里。首次加载时顺手加密一次。
@@ -204,6 +257,8 @@ def _migrate_legacy_key() -> None:
 
 
 def load_config() -> dict[str, Any]:
+    # 先做一次性迁移：它可能改写盘上的文件，之后读到的就是新值
+    _migrate_loose_gap()
     cfg = copy.deepcopy(DEFAULTS)
     if CONFIG_PATH.exists():
         try:
@@ -303,11 +358,35 @@ def _font_dirs() -> list[Path]:
     return [d for d in dirs if d and d.is_dir()]
 
 
+_FONT_CACHE: tuple[tuple, list[dict[str, str]]] | None = None
+
+
+def _dirs_stamp(dirs: list[Path]) -> tuple:
+    """目录指纹：路径 + mtime。用来判断字体列表缓存是否还能用。"""
+    out = []
+    for d in dirs:
+        try:
+            out.append((str(d), d.stat().st_mtime_ns))
+        except OSError:
+            out.append((str(d), 0))
+    return tuple(out)
+
+
 def discover_fonts() -> list[dict[str, str]]:
-    """返回可用中文字体列表 [{name, path}]，项目 data/fonts 优先。"""
+    """返回可用中文字体列表 [{name, path}]，项目 data/fonts 优先。
+
+    结果按「字体目录的 mtime」缓存：排版时每个框都要 resolve_font → 这里，
+    30 个框就是 30 次扫盘（iterdir 系统字体目录最慢）。目录没变就直接给上次的列表；
+    往 data/fonts 里丢新字体、装新字体都会改动目录 mtime，缓存自然失效。
+    """
+    global _FONT_CACHE
+    dirs = _font_dirs()
+    stamp = _dirs_stamp(dirs)
+    if _FONT_CACHE and _FONT_CACHE[0] == stamp:
+        return [dict(f) for f in _FONT_CACHE[1]]
+
     found: list[dict[str, str]] = []
     seen: set[str] = set()
-    dirs = _font_dirs()
     for label, filenames in _FONT_CANDIDATES:
         for d in dirs:
             for fn in filenames:
@@ -321,6 +400,7 @@ def discover_fonts() -> list[dict[str, str]]:
             if p.suffix.lower() in (".ttf", ".otf", ".ttc") and str(p).lower() not in seen:
                 seen.add(str(p).lower())
                 found.append({"name": p.stem, "path": str(p)})
+    _FONT_CACHE = (stamp, [dict(f) for f in found])
     return found
 
 

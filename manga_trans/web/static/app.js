@@ -27,6 +27,7 @@ const S = {
   outVersion: 0,
   outExists: false,
   dirty: false,
+  saveConflict: false,   // 上次保存是不是被乐观锁挡了（409）
   sizeAuto: true,
   areas: {},
   zoomMode: "fit",
@@ -54,7 +55,11 @@ async function api(path, body, method) {
   } catch (e) {
     data = { detail: txt };
   }
-  if (!r.ok) throw new Error((data && (data.detail || data.message)) || r.statusText);
+  if (!r.ok) {
+    const err = new Error((data && (data.detail || data.message)) || r.statusText);
+    err.status = r.status;   // 调用方要区分 409（冲突 / 任务占用）和真正的失败
+    throw err;
+  }
   return data;
 }
 
@@ -362,6 +367,9 @@ function updatePager() {
 
 async function openDir(dir, keepPage) {
   if (!dir) return;
+  // 必须在覆盖 S.dir 之前保存：saveDoc 是按 S.dir 落盘的，
+  // 先换 S.dir 再存，会把旧目录的页面文档写进新目录。
+  if (!(await commitBeforeLeave())) return;
   try {
     const data = await api("/api/open", { dir });
     S.dir = data.dir;
@@ -419,9 +427,35 @@ async function refreshHealth() {
 
 /* ------------------------------------------------------------------ 页面加载与画布缩放 */
 
+/* 换页 / 换目录之前的「先存再走」。返回 false 表示不该继续（用户取消或保存失败）。 */
+
+async function commitBeforeLeave() {
+  if (!S.dirty || !S.doc) return true;
+  if (await saveDoc()) return true;
+  if (!S.saveConflict) return false;   // 普通失败：停在原地，别把改动带走
+  // 冲突：磁盘上是别的窗口写的更新版本。给一条明确的出路，
+  // 否则用户会卡在「每次翻页都保存失败」的死循环里。
+  const go = await uiConfirm({
+    title: "这一页在别处被改过",
+    message: "磁盘上的版本比你看到的更新（可能是另一个窗口改的）。继续会丢弃你尚未保存的改动，载入磁盘上的最新内容。",
+    confirmText: "丢弃我的改动",
+    danger: true,
+  });
+  if (!go) return false;
+  S.dirty = false;
+  S.saveConflict = false;
+  return true;
+}
+
 async function loadPage(name, prepare) {
   if (!name || !S.dir) return;
+  // 翻页前先把没保存的改动落盘：自动渲染关掉时，Ctrl+S 之前按 PageDown
+  // 就是整页改动全丢，而且没有任何提示。
+  if (!(await commitBeforeLeave())) return;
   cancelAutoRender();
+  // 上一页的半截操作不能带到新页上：拖文字区的 window 监听、钢笔没画完的路径
+  abortAreaDrag();
+  if (S.addMode) setAddMode(false);
   try {
     S.cur = name;
     S.peeking = false;
@@ -442,6 +476,7 @@ function applyPagePayload(data) {
   S.fonts = data.fonts || [];
   S.sel = null;
   S.dirty = false;
+  S.saveConflict = false;
   syncCurrentPageMeta();
   renderPageList();
   fillFontOptions();
@@ -599,6 +634,16 @@ const HANDLE_CURSOR = {
   se: "nwse-resize", s: "ns-resize", sw: "nesw-resize", w: "ew-resize",
 };
 let areaEls = null;
+// 正在拖的手柄：{abort()} 摘掉 window 上的 pointermove/pointerup。
+// 不摘的话，拖到一半翻页，闭包里的 b 还指着旧页的框，onMove 会往新页同 id 的
+// 框上写 area，onUp 还会对新页做一次多余的保存+渲染。
+let areaDragAbort = null;
+
+function abortAreaDrag() {
+  if (!areaDragAbort) return;
+  try { areaDragAbort(); } catch (e) { /* 已经收尾过了 */ }
+  areaDragAbort = null;
+}
 
 function areaOf(b) {
   if (!b) return null;
@@ -726,6 +771,7 @@ function startAreaDrag(ev, dir) {
   const onUp = async () => {
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
+    areaDragAbort = null;
     if (areaEls && areaEls.dimLbl) areaEls.dimLbl.style.display = "none";
     if (!moved) return;
     S.dirty = true;
@@ -740,6 +786,11 @@ function startAreaDrag(ev, dir) {
 
   window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", onUp);
+  areaDragAbort = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    if (areaEls && areaEls.dimLbl) areaEls.dimLbl.style.display = "none";
+  };
 }
 
 function updateAreaHint() {
@@ -821,6 +872,14 @@ function renderOverview() {
   const enabled = S.doc.boxes.filter((b) => b.enabled).length;
   const translated = S.doc.boxes.filter((b) => (b.tgt_text || "").trim()).length;
   $("ovMeta").textContent = `${S.doc.width} × ${S.doc.height} px · 共 ${total} 框 · ${enabled} 启用 · ${translated} 已译`;
+  // 页面级 warnings（「未检测到任何文字区域」之类）以前只写进 JSON，界面上看不到
+  const warns = (S.doc.warnings || []).filter(Boolean);
+  const warnEl = $("ovWarn");
+  if (warnEl) {
+    warnEl.hidden = !warns.length;
+    warnEl.textContent = warns.join(" · ");
+    warnEl.title = warns.join("\n");
+  }
   $("boxListCount").textContent = `${total} 项`;
 
   const list = $("boxList");
@@ -1054,6 +1113,7 @@ async function runAutoRender() {
 
 async function saveDoc() {
   if (!S.doc) return false;
+  S.saveConflict = false;
   // 任务线程正在逐页写同一份 JSON，这时候保存就是两边互相覆盖
   if (S.jobRunning) {
     toast("批量任务运行中，改动暂不保存", "error");
@@ -1061,8 +1121,12 @@ async function saveDoc() {
   }
   applyEditor(true);
   try {
-    await api("/api/page/save", { dir: S.dir, doc: S.doc });
+    const r = await api("/api/page/save", { dir: S.dir, doc: S.doc });
+    // 后端每次保存都会推进 updated_at（乐观锁的版本号），前端得跟上，
+    // 否则下一次保存会拿着旧版本号跟自己刚写的内容打架，一路 409。
+    if (r && typeof r.updated_at === "number") S.doc.updated_at = r.updated_at;
   } catch (e) {
+    S.saveConflict = e && e.status === 409;
     toast("保存失败：" + e.message, "error");
     return false;
   }
@@ -2255,14 +2319,28 @@ function bind() {
 
   $("btnReocr").onclick = async () => {
     if (S.sel == null) return;
+    const btn = $("btnReocr");
+    if (btn.dataset.busy === "1") return;
+    const id = S.sel;
+    const page = S.cur;
+    btn.dataset.busy = "1";
+    btn.disabled = true;
+    btn.textContent = "识别中…";
     try {
-      await saveDoc();
-      const r = await api("/api/page/ocr", { dir: S.dir, name: S.cur, box_id: S.sel });
+      // 任务运行中 saveDoc 会返回 false（后端此时也回 409），
+      // 以前不看返回值照发 OCR，界面表现就是「点了没反应」。
+      if (!(await saveDoc())) return;
+      const r = await api("/api/page/ocr", { dir: S.dir, name: page, box_id: id });
+      if (S.sel !== id || S.cur !== page) return;
       $("fSrc").value = r.text || "";
       applyEditor();
       toast("已更新识别原文", "done");
     } catch (e) {
       toast(String(e.message), "error");
+    } finally {
+      btn.dataset.busy = "";
+      btn.disabled = false;
+      btn.textContent = "重识别";
     }
   };
 

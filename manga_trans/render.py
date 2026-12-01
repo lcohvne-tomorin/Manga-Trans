@@ -332,7 +332,9 @@ def area_for(style: Style, polygon: list[list[int]], cfg: dict) -> tuple[int, in
     if a and len(a) == 4:
         x, y, w, h = (int(v) for v in a)
         return x, y, max(8, w), max(8, h)
-    inset = style.inset if style.inset else float(cfg["render"].get("inset", 0.10))
+    # 注意用 is None 判断：inset=0 是合法输入（用户拉满边距），
+    # 写成 `if style.inset` 会把 0 当成"没填"，悄悄退回全局 0.10。
+    inset = style.inset if style.inset is not None else float(cfg["render"].get("inset", 0.10))
     return text_area(polygon, inset)
 
 
@@ -357,7 +359,6 @@ def layout(text: str, polygon: list[list[int]], style: Style, cfg: dict) -> dict
     if not font_path:
         raise RuntimeError("找不到可用的中文字体，请把字体文件放进 data/fonts/")
 
-    inset = style.inset if style.inset else float(cfg["render"].get("inset", 0.10))
     ax, ay, aw, ah = area_for(style, polygon, cfg)
     ls = style.line_spacing or float(cfg["render"].get("line_spacing", 1.12))
     min_size = int(cfg["render"].get("min_font_size", 10))
@@ -377,8 +378,11 @@ def layout(text: str, polygon: list[list[int]], style: Style, cfg: dict) -> dict
                 "area": (ax, ay, aw, ah), "gap": gap, "fixed": True}
 
     if style.direction == "v":
-        # 竖排每列至少要有几个字，否则视觉上会读成横排——这是我踩过的坑
-        min_col_chars = min(4, len(text.replace("\n", "")) or 1)
+        # 竖排每列至少两个字，否则视觉上会读成横排。
+        # 这里曾经要求 4 个字，结果在宽扁框里把字号压到 11px（400×60 的框、6 字译文，
+        # 横排能到 44，差 4 倍）。而对正常竖长的气泡，卡住字号的是 max_size，
+        # 「每列 4 字」根本不起作用——它只在扁框里生效，而且只帮倒忙。
+        min_col_chars = min(2, len(text.replace("\n", "")) or 1)
         for size in range(max_size, min_size - 1, -1):
             font = get_font(font_path, size)
             gap = size * ls

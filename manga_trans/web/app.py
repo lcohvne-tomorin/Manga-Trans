@@ -15,7 +15,7 @@ from typing import Any
 import cv2
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -52,6 +52,7 @@ JOB: dict[str, Any] = {
     "started_at": 0.0,
     "log": [],
     "warnings": [],
+    "failed": 0,
 }
 _JOB_LOCK = threading.Lock()
 # 协作式取消：任务线程每页开头看一次，命令式 kill 在 Python 里没有安全做法
@@ -82,6 +83,20 @@ def _progress(stage: str, done: int, total: int, msg: str) -> None:
         JOB["log"].append(f"[{stage}] {msg}")
         if len(JOB["log"]) > 300:
             JOB["log"] = JOB["log"][-300:]
+
+
+def _fail_page(name: str, stage: str, err: Exception) -> None:
+    """单页出事只记一笔，不拖垮整本书。
+
+    识别和嵌字以前是裸循环：一页截断的 jpg、一份比程序新的页面 JSON，
+    抛出去就被最外层 except 接住，**这一页之后的所有页直接不再处理**，
+    用户拿到的是一本残缺的漫画，而任务状态只显示笼统的「失败」。
+    """
+    msg = f"{name}：{stage}失败，已跳过（{type(err).__name__}: {err}）"
+    with _JOB_LOCK:
+        JOB["warnings"].append(msg)
+        JOB["failed"] += 1
+    _progress(stage, JOB["done"], JOB["total"], msg)
 
 
 # ---------------------------------------------------------------- 请求体
@@ -283,11 +298,26 @@ def _doc_payload(src: Path, doc: PageDoc) -> dict:
 
 @app.post("/api/page/save")
 def save_page(req: SaveReq):
+    """保存整页。带乐观锁：磁盘上的 updated_at 比前端读到的更新就拒绝。
+
+    desktop.py 支持「复用已有实例再开一个窗口」，两个窗口编辑同一页时，
+    后点的那个会静默覆盖先写的（`_assert_idle` 只挡批量任务，挡不住这个）。
+    冲突时回 409 让前端重新打开这一页，比悄悄丢一半译文好。
+    """
     _assert_idle("保存页面")
     src = Path(req.dir)
     doc = PageDoc.from_dict(req.doc)
+    base = float(req.doc.get("updated_at") or 0)
+    old = store.load_page(src, doc.page)
+    if old is not None and base and old.updated_at and abs(old.updated_at - base) > 1e-3:
+        raise HTTPException(
+            409,
+            "这一页刚被另一个窗口改过，你的保存已取消。请重新打开这一页再编辑，"
+            "否则会覆盖对方的改动。",
+        )
+    doc.updated_at = time.time()
     store.save_page(src, doc)
-    return {"ok": True, "version": time.time()}
+    return {"ok": True, "version": time.time(), "updated_at": doc.updated_at}
 
 
 @app.post("/api/page/render")
@@ -322,6 +352,9 @@ def redetect(req: PageReq):
 
 @app.post("/api/page/ocr")
 def reocr(req: OcrReq):
+    # 只读不写盘，但 get_engine 要拿 _LOCK 排队：批量任务正在 OCR 时，
+    # 这个请求会一直卡在那儿，界面看起来像「点了没反应」。
+    _assert_idle("重新识别这一框")
     src = Path(req.dir)
     doc = store.load_page(src, req.name)
     if doc is None:
@@ -462,7 +495,7 @@ def run(req: RunReq):
             raise HTTPException(409, "已有任务在跑")
         _STOP.clear()
         JOB.update(running=True, cancelled=False, stage="准备", done=0, total=0, message="", error="",
-                   started_at=time.time(), log=[], warnings=[])
+                   started_at=time.time(), log=[], warnings=[], failed=0)
     t = threading.Thread(target=_run_job, args=(req,), daemon=True)
     t.start()
     return {"ok": True}
@@ -504,18 +537,43 @@ def _run_job(req: RunReq) -> None:
             raise RuntimeError("目录里没有图片")
 
         docs: list[PageDoc] = []
+
+        def _load_all() -> list[PageDoc]:
+            """逐页读盘，读不动的跳过并记账（SchemaVersionError 也在这里挡）。"""
+            out: list[PageDoc] = []
+            for p in imgs:
+                _check_stop()
+                try:
+                    d = store.load_page(src, p.name)
+                except _Cancelled:
+                    raise
+                except Exception as e:
+                    _fail_page(p.name, "读取页面数据", e)
+                    continue
+                if d is not None:
+                    out.append(d)
+            return out
+
         if req.mode in ("full", "ocr"):
             for i, p in enumerate(imgs, 1):
                 _check_stop()
                 _progress("识别", i, total, f"{p.name} 检测+识别中")
-                doc = pipeline.prepare_page(src, p.name, cfg, force_detect=req.force)
+                try:
+                    doc = pipeline.prepare_page(src, p.name, cfg, force_detect=req.force)
+                except _Cancelled:
+                    raise
+                except Exception as e:
+                    _fail_page(p.name, "识别", e)
+                    continue
                 docs.append(doc)
-            _progress("识别", total, total, f"完成 {total} 页")
+            with _JOB_LOCK:
+                done = JOB["failed"]
+            _progress("识别", total, total,
+                      f"完成 {total - done} 页" + (f"，{done} 页失败" if done else ""))
             _check_stop()
 
         if req.mode in ("full", "translate"):
-            docs = [store.load_page(src, p.name) for p in imgs]
-            docs = [d for d in docs if d is not None]
+            docs = _load_all()
             if not docs:
                 raise RuntimeError("没有可翻译的页，请先识别")
             n = sum(len(d.pending()) for d in docs)
@@ -534,26 +592,39 @@ def _run_job(req: RunReq) -> None:
 
         if req.mode in ("full", "render"):
             if not docs:
-                docs = [store.load_page(src, p.name) for p in imgs]
-                docs = [d for d in docs if d is not None]
+                docs = _load_all()
             for i, doc in enumerate(docs, 1):
                 _check_stop()
                 has_text = any(b.enabled and (b.tgt_text or "").strip() for b in doc.boxes)
                 _progress("嵌字", i, len(docs),
                           f"{doc.page} " + ("渲染中" if has_text else "无译文，原样输出"))
-                pipeline.render_doc(src, doc, cfg)
+                try:
+                    pipeline.render_doc(src, doc, cfg)
+                except _Cancelled:
+                    raise
+                except Exception as e:
+                    _fail_page(doc.page, "嵌字", e)
+                    continue
             # 没有页面数据的图（没检测过）也补一份原图，保证输出目录不缺页
             filled = 0
             for p in imgs:
                 _check_stop()
                 if not store.output_path(src, p.name).is_file():
-                    store.copy_original(src, p.name)
+                    try:
+                        store.copy_original(src, p.name)
+                    except Exception as e:
+                        _fail_page(p.name, "补入原图", e)
+                        continue
                     filled += 1
             msg = "全部完成" + (f"，另补入 {filled} 页原图" if filled else "")
             _progress("嵌字", len(docs), len(docs), msg)
 
         with _JOB_LOCK:
-            msg = "任务完成" if not JOB["warnings"] else "完成，但有问题"
+            failed = JOB["failed"]
+            if failed:
+                msg = f"完成，但 {failed} 页失败（明细见日志）"
+            else:
+                msg = "任务完成" if not JOB["warnings"] else "完成，但有问题"
             JOB.update(running=False, stage="完成", message=msg)
     except _Cancelled:
         _progress("取消", 0, 0, "任务已取消，已完成的页保留在输出目录")
@@ -621,7 +692,10 @@ def health():
 
 @app.get("/")
 def index():
-    return FileResponse(str(STATIC / "index.html"))
+    # 版本号只留 manga_trans.__version__ 一份真值：HTML 里写 {{VERSION}}，
+    # 这里替换掉。以前 index.html 里手写 v1.5.1，首屏会闪一下三个版本前的号。
+    html = (STATIC / "index.html").read_text(encoding="utf-8").replace("{{VERSION}}", APP_VERSION)
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
