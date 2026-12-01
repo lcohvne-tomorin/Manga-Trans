@@ -37,6 +37,9 @@ const S = {
   browse: { path: "", parent: "", drives: [] },
   lastJob: null,
   jobRunning: false,
+  // 整书术语表：{terms, based_on, extracted_at, model, current, use_glossary}
+  // current.count 是当前全书实际对白条数，与 based_on.count 不一致就说明表可能缺词
+  glossary: null,
 };
 
 /* ------------------------------------------------------------------ 工具 */
@@ -403,6 +406,7 @@ async function openDir(dir, keepPage) {
       showInspector();
     }
     await refreshHealth();
+    await refreshGlossary();   // 换目录后顶栏徽标要跟着换，否则显示的是上一本书的条数
   } catch (e) {
     toast(String(e.message), "error");
   }
@@ -1727,7 +1731,6 @@ async function openSettings() {
     $("cTemp").value = c.api.temperature ?? 0.35;
     $("cChunk").value = c.api.chunk_size ?? 30;
     $("cTimeout").value = c.api.timeout ?? 120;
-    $("cGlossary").checked = !!c.api.use_glossary;
 
     $("cLang").value = c.source_lang || "auto";
     $("cDir").value = c.render.direction || "h";
@@ -1841,6 +1844,217 @@ function syncDetectPreset() {
   markDetectPreset("custom");
 }
 
+/* ---------------------------------------------------------------- 整话术语表 */
+
+function glIsStale(g) {
+  const n = (g && g.terms ? g.terms.length : 0);
+  if (!n) return false;
+  const cur = (g.current || {}).count || 0;
+  return cur !== ((g.based_on || {}).count || 0);
+}
+
+function glStatusText(g) {
+  const n = (g.terms || []).length;
+  const cur = (g.current || {}).count || 0;
+  const base = (g.based_on || {}).count || 0;
+  const when = g.extracted_at
+    ? new Date(g.extracted_at * 1000).toLocaleString("zh-CN", { hour12: false })
+    : "";
+  if (!n) {
+    return cur
+      ? `这本书还没有术语表。当前全书 ${cur} 条对白，点右上「提取」让模型挑出人名、称谓与专有名词。`
+      : "这本书还没有术语表，也还没有识别出原文。先跑一次识别。";
+  }
+  const tail = g.model ? `，${g.model}` : "";
+  if (cur !== base) {
+    return `表里 ${n} 条，基于 ${base} 条对白提取（${when}${tail}）。当前全书 ${cur} 条——数目对不上，说明提取之后又识别过新页，可能缺词，建议重新提取。`;
+  }
+  return `表里 ${n} 条，基于 ${base} 条对白提取（${when}${tail}）。与当前全书一致。`;
+}
+
+/** 刷新顶栏徽标：87 = 已提条数，87/94 = 与当前对白数不一致，— = 还没提取 */
+async function refreshGlossary() {
+  const btn = $("btnGlossary");
+  const badge = $("glBadge");
+  if (!btn || !badge) return null;
+  const paint = (n, cur, base) => {
+    const stale = n > 0 && cur !== base;
+    btn.classList.toggle("has-gl", n > 0);
+    btn.classList.toggle("is-stale", stale);
+    // 只显示条数。曾经想写成「87/94」（术语条数 / 全书对白条数），但两者量纲不同：
+    // 4 条术语对 4 条对白会渲染成「4/4」，看着像「一切正常」，实际是告警态。
+    // 过期与否交给颜色 + 悬停说明 + 面板里的整句解释，不在一枚小徽标里塞除法。
+    badge.textContent = n === 0 ? "—" : String(n);
+    btn.title = n === 0
+      ? "整话术语表：还没提取。点开可让模型挑出人名与专有名词"
+      : `整话术语表：${n} 条${stale ? `。提取之后全书对白变成了 ${cur} 条，可能缺词，建议重新提取` : "，与当前全书一致"}`;
+  };
+  if (!S.dir) {
+    S.glossary = null;
+    paint(0, 0, 0);
+    return null;
+  }
+  try {
+    const g = await api("/api/glossary?dir=" + encodeURIComponent(S.dir));
+    S.glossary = g;
+    paint((g.terms || []).length, (g.current || {}).count || 0, (g.based_on || {}).count || 0);
+    return g;
+  } catch (e) {
+    S.glossary = null;
+    paint(0, 0, 0);
+    return null;
+  }
+}
+
+function glRow(term) {
+  const row = document.createElement("div");
+  row.className = "gl-row";
+
+  const src = document.createElement("input");
+  src.type = "text";
+  src.className = "gl-src";
+  src.value = term.src || "";
+  src.placeholder = "原文";
+
+  const arrow = document.createElement("span");
+  arrow.className = "gl-arrow";
+  arrow.textContent = "→";
+
+  const zh = document.createElement("input");
+  zh.type = "text";
+  zh.className = "gl-zh" + (term.manual ? " gl-manual" : "");
+  zh.value = term.zh || "";
+  zh.placeholder = "译法";
+  if (term.manual) zh.title = "手改过的译法，重新提取时会保留";
+
+  const mark = () => {
+    zh.classList.add("gl-manual");
+    zh.title = "手改过的译法，重新提取时会保留";
+  };
+  src.addEventListener("input", mark);
+  zh.addEventListener("input", mark);
+
+  const del = document.createElement("button");
+  del.type = "button";
+  del.className = "gl-del";
+  del.textContent = "×";
+  del.title = "删掉这一条";
+  del.onclick = () => row.remove();
+
+  row.append(src, arrow, zh, del);
+  return row;
+}
+
+function renderGlossaryList() {
+  const box = $("glList");
+  if (!box) return;
+  const terms = (S.glossary && S.glossary.terms) || [];
+  box.innerHTML = "";
+  if (!terms.length) {
+    box.innerHTML = '<div class="gl-empty">提取之后，人名、称谓、专有名词会列在这里，可以逐条改。</div>';
+    return;
+  }
+  terms.forEach((t) => box.appendChild(glRow(t)));
+}
+
+function readGlossaryRows() {
+  const out = [];
+  $("glList").querySelectorAll(".gl-row").forEach((row) => {
+    const src = row.querySelector(".gl-src").value.trim();
+    const zhEl = row.querySelector(".gl-zh");
+    const zh = zhEl.value.trim();
+    if (!src || !zh) return;   // 空行直接丢掉，不报错
+    out.push({ src, zh, manual: zhEl.classList.contains("gl-manual") });
+  });
+  return out;
+}
+
+function paintGlossary(g) {
+  S.glossary = g;
+  $("glStatus").textContent = glStatusText(g);
+  $("glStatus").classList.toggle("stale", glIsStale(g));
+  $("glUse").checked = !!g.use_glossary;
+  renderGlossaryList();
+}
+
+async function openGlossary() {
+  if (!S.dir) {
+    toast("先打开一个书籍目录", "error");
+    return;
+  }
+  openModal($("glossaryModal"));
+  $("glStatus").textContent = "读取中…";
+  $("glStatus").classList.remove("stale");
+  $("glList").innerHTML = '<div class="gl-empty">读取中…</div>';
+  const g = await refreshGlossary();
+  if (!g) {
+    $("glStatus").textContent = "读取术语表失败";
+    $("glStatus").classList.add("stale");
+    return;
+  }
+  paintGlossary(g);
+}
+
+async function saveGlossary() {
+  if (!S.dir) return;
+  const terms = readGlossaryRows();
+  try {
+    const g = await api("/api/glossary", { dir: S.dir, terms }, "PUT");
+    paintGlossary(g);
+    await refreshGlossary();
+    toast(`已保存 ${terms.length} 条术语`, "done");
+  } catch (e) {
+    toast(String(e.message), "error");
+  }
+}
+
+async function buildGlossary() {
+  if (!S.dir) {
+    toast("先打开一个书籍目录", "error");
+    return;
+  }
+  const btn = $("glBuild");
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "提取中…";
+  $("glStatus").textContent = "正在调用模型提取术语，可能要十几秒…";
+  $("glStatus").classList.remove("stale");
+  try {
+    const g = await api("/api/glossary/build", { dir: S.dir });
+    paintGlossary(g);
+    await refreshGlossary();
+    const warn = (g.warnings || [])[0];
+    if (warn) {
+      // 状态条用 pre-line，另起一行放警告，别跟正文挤成「。；保留 1 条」
+      $("glStatus").textContent = glStatusText(g) + "\n" + warn;
+      $("glStatus").classList.add("stale");
+    }
+    if ((g.terms || []).length) toast(`提取到 ${g.terms.length} 条术语`, "done");
+    else toast(warn || "模型没有给出术语", "error");
+  } catch (e) {
+    const msg = String(e.message);
+    $("glStatus").textContent = msg;
+    $("glStatus").classList.add("stale");
+    toast(msg, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
+async function saveGlossarySwitch() {
+  try {
+    const c = S.cfg || (await api("/api/config"));
+    delete c.api.api_key_masked;
+    c.api.use_glossary = $("glUse").checked;
+    S.cfg = await api("/api/config", { config: c });
+    toast($("glUse").checked ? "已开启：没有术语表时自动提取" : "已关闭自动提取", "done");
+  } catch (e) {
+    $("glUse").checked = !$("glUse").checked;   // 存不上就翻回去，别让界面撒谎
+    toast(String(e.message), "error");
+  }
+}
+
 async function saveSettings() {
   try {
     const c = S.cfg || (await api("/api/config"));
@@ -1851,7 +2065,8 @@ async function saveSettings() {
     c.api.temperature = parseFloat($("cTemp").value || "0.35");
     c.api.chunk_size = parseInt($("cChunk").value || "30", 10);
     c.api.timeout = parseInt($("cTimeout").value || "120", 10);
-    c.api.use_glossary = $("cGlossary").checked;
+    // use_glossary 不在这里改：它已经搬到顶栏「术语表」面板里，
+    // 留在这里会出现「设置里改了、面板没变」的双份真相。
 
     c.source_lang = $("cLang").value;
     c.render.direction = $("cDir").value;
@@ -1973,6 +2188,23 @@ function bind() {
     runBatch("full");
   };
   $("btnRerender").onclick = () => runBatch("render");
+
+  // 术语表：顶栏按钮 → 面板（查看 / 手改 / 重新提取 / 自动提取开关）
+  $("btnGlossary").onclick = openGlossary;
+  $("glClose").onclick = () => (closeModal($("glossaryModal")));
+  $("glossaryModal").onclick = (e) => {
+    if (e.target === $("glossaryModal")) closeModal($("glossaryModal"));
+  };
+  $("glAdd").onclick = () => {
+    if ($("glList").querySelector(".gl-empty")) $("glList").innerHTML = "";
+    // 手动加的行天生就是「手改」，重新提取时不能被模型覆盖
+    const row = glRow({ src: "", zh: "", manual: true });
+    $("glList").appendChild(row);
+    row.querySelector(".gl-src").focus();
+  };
+  $("glSave").onclick = saveGlossary;
+  $("glBuild").onclick = buildGlossary;
+  $("glUse").onchange = saveGlossarySwitch;
 
   // 日志 & 快捷键 & 设置弹窗
   $("jobPill").onclick = async () => {
@@ -2438,6 +2670,7 @@ function bind() {
       if (!$("settingsModal").hidden) closeModal($("settingsModal"));
       if (!$("logModal").hidden) closeModal($("logModal"));
       if (!$("shortcutsModal").hidden) closeModal($("shortcutsModal"));
+      if (!$("glossaryModal").hidden) closeModal($("glossaryModal"));
       if (typing && t.blur) t.blur();
       return;
     }

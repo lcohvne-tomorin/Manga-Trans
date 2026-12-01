@@ -393,7 +393,10 @@ def translate_box(req: TranslateReq):
     if not (cfg.get("api", {}).get("api_key") or "").strip():
         raise HTTPException(400, "未配置 API key，请点右上角「设置」填写")
     try:
-        zh, warns = pipeline.translate_box(doc, box, cfg, context=req.context)
+        # 单框也要带术语表：整本翻到第 3 页和第 40 页，「先生」得是同一个译法。
+        # 整表从盘上读，按命中筛过再送（一般在 0~3 条），几乎不增加 token。
+        gl = store.load_glossary(src)["terms"]
+        zh, warns = pipeline.translate_box(doc, box, cfg, context=req.context, glossary=gl)
     except Exception as e:
         raise HTTPException(502, f"翻译失败：{e}")
     if not zh:
@@ -403,6 +406,101 @@ def translate_box(req: TranslateReq):
     box.status = "translated"
     store.save_page(src, doc)
     return {"ok": True, "zh": zh, "box": box.to_dict(), "warnings": warns}
+
+
+# ---------------------------------------------------------------- 术语表
+
+class GlossarySaveReq(BaseModel):
+    dir: str
+    terms: list[dict]
+
+
+class GlossaryBuildReq(BaseModel):
+    dir: str
+
+
+def _load_docs_for_glossary(src: Path) -> list[PageDoc]:
+    """术语表要用整书原文。坏页直接跳过——一张表不值得因为某一页读不动就整个失败，
+    这与批量任务里「失败页记账后继续」是同一个原则。"""
+    docs: list[PageDoc] = []
+    for p in store.list_images(src):
+        try:
+            d = store.load_page(src, p.name)
+        except Exception:
+            continue
+        if d is not None:
+            docs.append(d)
+    return docs
+
+
+@app.get("/api/glossary")
+def get_glossary(dir: str = Query(...)):
+    """盘上的术语表 + 当前全书实际对白条数。
+
+    current 是给界面显示「87/94」用的：两个数不一致，说明提取之后又识别了新页，
+    表可能缺词。这里只统计事实，不自动重提、不阻塞翻译。
+    """
+    src = Path(dir)
+    if not src.is_dir():
+        raise HTTPException(404, "目录不存在")
+    data = store.load_glossary(src)
+    items = pipeline.glossary_items(_load_docs_for_glossary(src))
+    cfg = cfg_mod.load_config()
+    return {
+        **data,
+        "current": {"count": len(items)},
+        "use_glossary": bool(cfg.get("api", {}).get("use_glossary", True)),
+    }
+
+
+@app.put("/api/glossary")
+def put_glossary(req: GlossarySaveReq):
+    """保存手改。改过的条目一律标 manual，重新提取时才不会被模型覆盖。"""
+    _assert_idle("修改术语表")
+    src = Path(req.dir)
+    if not src.is_dir():
+        raise HTTPException(404, "目录不存在")
+    old = store.load_glossary(src)
+    prev = {t["src"]: t for t in old["terms"]}
+    terms: list[dict] = []
+    for t in req.terms:
+        if not isinstance(t, dict):
+            continue
+        s = str(t.get("src") or "").strip()
+        z = str(t.get("zh") or "").strip()
+        if not s or not z:
+            continue
+        before = prev.get(s)
+        # 译法与盘上不同 = 用户动过。原样提交的沿用原标记，
+        # 否则「打开面板点一下保存」会把整张表全变成手改，之后重新提取就再也不更新了。
+        manual = bool(t.get("manual")) or (before is not None and before.get("zh") != z)
+        terms.append({"src": s, "zh": z, "manual": manual})
+    data = {**old, "terms": terms}
+    store.save_glossary(src, data)
+    return {**data, "saved": len(terms)}
+
+
+@app.post("/api/glossary/build")
+def build_glossary_api(req: GlossaryBuildReq):
+    """提取整话术语表。单次同步调用（不进任务队列），所以必须挂忙碌守卫。"""
+    _assert_idle("提取术语表")
+    src = Path(req.dir)
+    if not src.is_dir():
+        raise HTTPException(404, "目录不存在")
+    cfg = cfg_mod.load_config()
+    if not (cfg.get("api", {}).get("api_key") or "").strip():
+        raise HTTPException(400, "未配置 API key，请点右上角「设置」填写")
+    docs = _load_docs_for_glossary(src)
+    if not docs:
+        raise HTTPException(400, "没有可用的页面，先把整本识别一遍")
+    items = pipeline.glossary_items(docs)
+    if not items:
+        raise HTTPException(400, "全书还没有识别出原文，先点「全部运行」或「仅批量识别」")
+    try:
+        data, warns = pipeline.build_glossary_now(src, docs, cfg)
+    except Exception as e:
+        raise HTTPException(502, f"术语提取失败：{e}")
+    return {**data, "current": {"count": len(items)}, "warnings": warns}
 
 
 def _resolve_add_polygon(req: AddBoxReq, img_w: int, img_h: int) -> list[list[int]]:

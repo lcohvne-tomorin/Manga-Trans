@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -15,7 +16,7 @@ from . import ocr as ocr_mod
 from . import render as render_mod
 from . import store
 from .models import PageDoc, Style, TextBox
-from .translate import Translator
+from .translate import Translator, filter_glossary
 
 Progress = Callable[[str, int, int, str], None]
 
@@ -118,6 +119,101 @@ def prepare_page(src_dir: str | Path, page_name: str, cfg: dict, force_detect: b
     return doc
 
 
+# ---------------------------------------------------------------- 术语表
+
+GLOSSARY_MIN_ITEMS = 8
+
+
+def glossary_items(docs: list[PageDoc]) -> list[dict]:
+    """整书全部待翻原文，按页序。
+
+    用 pending() 而不是「还没翻过的框」：部分页已经翻过时，若只拿剩下的当样本，
+    正好缺掉已翻那几页——而人名、称谓往往最先出现在开头几页，缺了它们，
+    提出来的表就是残的。
+    """
+    out: list[dict] = []
+    for doc in docs:
+        for b in doc.pending():
+            out.append({"text": b.src_text.strip(), "page": doc.page})
+    return out
+
+
+def merge_glossary(old_terms: list[dict], new_terms: list[dict]) -> tuple[list[dict], int, list[str]]:
+    """把新提取的结果并进旧表，手改过的条目优先保留。
+
+    重新提取只是「再问一次模型」，它不知道你改过什么；直接替换会把校对成果抹掉。
+    所以 manual 条目一律保留——包括模型这次压根没提到的那些。
+    返回 (合并后的表, 保留的手改条数, 与提取结果冲突的 src 列表)。
+    """
+    prev = {t["src"]: t for t in old_terms}
+    out: list[dict] = []
+    kept = 0
+    conflicts: list[str] = []
+    for t in new_terms:
+        old = prev.pop(t["src"], None)
+        if old and old.get("manual"):
+            out.append(old)
+            kept += 1
+            if old.get("zh") != t.get("zh"):
+                conflicts.append(old["src"])
+        else:
+            out.append({"src": t["src"], "zh": t["zh"], "manual": False})
+    for old in prev.values():
+        if old.get("manual"):
+            out.append(old)
+            kept += 1
+    return out, kept, conflicts
+
+
+def build_glossary_now(src_dir: str | Path, docs: list[PageDoc], cfg: dict) -> tuple[dict, list[str]]:
+    """显式提取：扫全书原文 → 问模型 → 与盘上旧表合并 → 落盘。"""
+    items = glossary_items(docs)
+    tr = Translator(cfg)
+    terms, warns = tr.build_glossary(items)
+    old = store.load_glossary(src_dir)
+    if not terms:
+        # 提取失败或为空时，绝不用空表覆盖手工做好的那张
+        if old["terms"]:
+            warns.append("本次提取没有结果，盘上原有术语表保持不变")
+        return old, warns
+    merged, kept, conflicts = merge_glossary(old["terms"], terms)
+    if kept:
+        warns.append(f"保留 {kept} 条手改过的译法")
+    if conflicts:
+        warns.append("与提取结果不同、已按手改保留：" + "、".join(conflicts[:5]))
+    data = {
+        "terms": merged,
+        "based_on": {"count": len(items), "pages": len(docs)},
+        "extracted_at": time.time(),
+        "model": tr.model,
+    }
+    store.save_glossary(src_dir, data)
+    return data, warns
+
+
+def prepare_glossary(src_dir: str | Path, docs: list[PageDoc], cfg: dict,
+                     explicit: list[dict] | None = None) -> tuple[list[dict], list[str]]:
+    """决定这一轮翻译用哪张术语表。
+
+    优先级：调用方显式传入 > 盘上已有的 > 自动提取（开关开、样本够）。
+    「盘上有就不再自动提」是关键——否则每次点翻译都多一次 API 调用，
+    而且会把用户手改过的译法冲掉。
+    """
+    if explicit is not None:
+        return explicit, []
+    saved = store.load_glossary(src_dir)
+    if saved["terms"]:
+        return saved["terms"], []
+    tr = Translator(cfg)
+    if not tr.use_glossary:
+        return [], ["未启用术语表"]
+    items = glossary_items(docs)
+    if len(items) < GLOSSARY_MIN_ITEMS:
+        return [], [f"对白只有 {len(items)} 条（不足 {GLOSSARY_MIN_ITEMS} 条），跳过术语提取"]
+    data, warns = build_glossary_now(src_dir, docs, cfg)
+    return data["terms"], warns
+
+
 # ---------------------------------------------------------------- 翻译
 
 def translate_docs(src_dir: str | Path, docs: list[PageDoc], cfg: dict,
@@ -141,10 +237,10 @@ def translate_docs(src_dir: str | Path, docs: list[PageDoc], cfg: dict,
             seq += 1
 
     tr = Translator(cfg)
-    if glossary is None and tr.use_glossary and len(items) >= 8 and not (should_stop and should_stop()):
-        glossary = tr.build_glossary(items)
+    terms, gl_warns = prepare_glossary(src_dir, docs, cfg, explicit=glossary)
 
-    result, warnings = tr.translate(items, glossary or [], should_stop=should_stop)
+    result, warnings = tr.translate(items, terms, should_stop=should_stop)
+    warnings = gl_warns + warnings
 
     for gid, zh in result.items():
         pair = idmap.get(gid)
@@ -194,11 +290,12 @@ def box_context(doc: PageDoc, box: TextBox, limit: int = 8) -> str:
 
 
 def translate_box(doc: PageDoc, box: TextBox, cfg: dict,
-                  context: bool = True) -> tuple[str, list[str]]:
+                  context: bool = True, glossary: list[dict] | None = None) -> tuple[str, list[str]]:
     """只翻一个框，一次请求。返回 (译文, warnings)。
 
-    和整页翻译的区别：不建术语表（那要额外一次请求），改用同页邻框当上下文，
-    人名与语气靠邻居的已有译文兜住。
+    和整页翻译的区别：不建术语表（那要额外一次请求），但「不建」不等于「不用」——
+    调用方从盘上读好整表传进来，这里按命中筛过再送，人名才不会跨页各翻各的。
+    同页邻框仍作为上下文一起送。
     """
     text = (box.src_text or "").strip()
     if not text:
@@ -207,7 +304,8 @@ def translate_box(doc: PageDoc, box: TextBox, cfg: dict,
     items = [{"id": 1, "text": text, "page": doc.page,
               "vertical": box.style.direction == "v"}]
     ctx = box_context(doc, box) if context else ""
-    result, warnings = tr.translate(items, [], context=ctx)
+    hits = filter_glossary(glossary or [], text)
+    result, warnings = tr.translate(items, hits, context=ctx)
     return (result.get(1) or "").strip(), warnings
 
 

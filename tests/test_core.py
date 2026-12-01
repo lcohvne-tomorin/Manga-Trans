@@ -1015,5 +1015,256 @@ class JobPageIsolationTest(unittest.TestCase):
             self.assertIn("1 页失败", web.JOB["message"])
 
 
+class GlossaryStoreTest(unittest.TestCase):
+    """术语表落盘：读不动的文件当没有，绝不能挡住翻译。"""
+
+    def _book(self, td: str) -> Path:
+        src = Path(td) / "book"
+        src.mkdir()
+        return src
+
+    def test_roundtrip_keeps_manual_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = self._book(td)
+            store.save_glossary(src, {
+                "terms": [{"src": "先生", "zh": "老师", "manual": True},
+                          {"src": "課長", "zh": "科长", "manual": False}],
+                "based_on": {"count": 42, "pages": 3}, "extracted_at": 123.0, "model": "m"})
+            got = store.load_glossary(src)
+            self.assertEqual([t["src"] for t in got["terms"]], ["先生", "課長"])
+            self.assertTrue(got["terms"][0]["manual"])
+            self.assertFalse(got["terms"][1]["manual"])
+            self.assertEqual(got["based_on"], {"count": 42, "pages": 3})
+
+    def test_missing_file_returns_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(store.load_glossary(self._book(td))["terms"], [])
+
+    def test_broken_file_does_not_raise(self):
+        """页面 JSON 坏了要隔离，术语表坏了不该——重提一次就有的东西，别拿它挡路。"""
+        with tempfile.TemporaryDirectory() as td:
+            src = self._book(td)
+            p = store.glossary_path(src)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("{ 这不是 json", encoding="utf-8")
+            self.assertEqual(store.load_glossary(src)["terms"], [])
+
+    def test_rows_missing_either_side_are_dropped(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = self._book(td)
+            store.save_glossary(src, {"terms": [
+                {"src": "", "zh": "空原文"}, {"src": "词", "zh": ""}, {"src": "詞", "zh": "词"}]})
+            self.assertEqual([t["src"] for t in store.load_glossary(src)["terms"]], ["詞"])
+
+
+class GlossaryFilterTest(unittest.TestCase):
+    """单框重翻只带命中的术语——两百条全塞进十几个字的请求是白烧 token。"""
+
+    TERMS = [{"src": "先生", "zh": "老师"}, {"src": "課長", "zh": "科长"},
+             {"src": "Alice", "zh": "爱丽丝"}]
+
+    def test_hit_on_substring(self):
+        from manga_trans.translate import filter_glossary
+        got = filter_glossary(self.TERMS, "先生、おはよう")
+        self.assertEqual([g["src"] for g in got], ["先生"])
+
+    def test_english_is_case_insensitive(self):
+        from manga_trans.translate import filter_glossary
+        self.assertEqual([g["src"] for g in filter_glossary(self.TERMS, "alice is here")], ["Alice"])
+
+    def test_no_hit_and_empty_inputs(self):
+        from manga_trans.translate import filter_glossary
+        self.assertEqual(filter_glossary(self.TERMS, "おはよう"), [])
+        self.assertEqual(filter_glossary([], "先生"), [])
+        self.assertEqual(filter_glossary(self.TERMS, ""), [])
+
+
+class GlossaryMergeTest(unittest.TestCase):
+    """重新提取不能把人工校对成果冲掉。"""
+
+    def test_manual_entries_win_and_conflict_is_reported(self):
+        from manga_trans import pipeline
+        merged, kept, conflicts = pipeline.merge_glossary(
+            [{"src": "課長", "zh": "科长", "manual": True}],
+            [{"src": "課長", "zh": "课长", "manual": False}])
+        self.assertEqual(merged[0]["zh"], "科长")
+        self.assertEqual(kept, 1)
+        self.assertEqual(conflicts, ["課長"])
+
+    def test_manual_entry_model_forgot_still_survives(self):
+        from manga_trans import pipeline
+        merged, kept, _ = pipeline.merge_glossary(
+            [{"src": "専務", "zh": "专务", "manual": True}],
+            [{"src": "先生", "zh": "老师", "manual": False}])
+        self.assertEqual({t["src"] for t in merged}, {"専務", "先生"})
+        self.assertEqual(kept, 1)
+
+    def test_auto_entries_are_refreshed(self):
+        from manga_trans import pipeline
+        merged, kept, _ = pipeline.merge_glossary(
+            [{"src": "先生", "zh": "老师", "manual": False}],
+            [{"src": "先生", "zh": "教员", "manual": False}])
+        self.assertEqual(merged[0]["zh"], "教员")
+        self.assertEqual(kept, 0)
+
+
+class _GlossaryCfg(unittest.TestCase):
+    CFG = {"api": {"base_url": "http://local", "api_key": "sk-test", "model": "m",
+                   "use_glossary": True}}
+
+    @staticmethod
+    def _docs(n: int) -> list:
+        doc = PageDoc(page="p1.jpg", width=100, height=100)
+        for i in range(n):
+            doc.boxes.append(TextBox(id=i + 1, polygon=[[0, 0], [10, 0], [10, 10], [0, 10]],
+                                     src_text=f"せりふ{i}"))
+        return [doc]
+
+
+class GlossaryPrepareTest(_GlossaryCfg):
+    """盘上有表就不再调 API——否则每次翻译都多花一次，还把校对结果冲掉。"""
+
+    def test_disk_glossary_short_circuits(self):
+        from unittest import mock
+        from manga_trans import pipeline
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            store.save_glossary(src, {"terms": [{"src": "先生", "zh": "老师", "manual": True}]})
+            with mock.patch.object(pipeline, "Translator") as T:
+                terms, warns = pipeline.prepare_glossary(src, self._docs(20), self.CFG)
+            T.assert_not_called()
+            self.assertEqual(terms[0]["zh"], "老师")
+            self.assertEqual(warns, [])
+
+    def test_too_few_lines_skips_with_reason(self):
+        from manga_trans import pipeline
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            terms, warns = pipeline.prepare_glossary(src, self._docs(3), self.CFG)
+            self.assertEqual(terms, [])
+            self.assertIn("不足 8 条", warns[0])
+
+    def test_disabled_by_switch(self):
+        from manga_trans import pipeline
+        cfg = json.loads(json.dumps(self.CFG))
+        cfg["api"]["use_glossary"] = False
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            terms, warns = pipeline.prepare_glossary(src, self._docs(20), cfg)
+            self.assertEqual(terms, [])
+            self.assertIn("未启用", warns[0])
+
+    def test_auto_build_saves_to_disk(self):
+        from unittest import mock
+        from manga_trans import pipeline
+
+        class Fake:
+            model = "m"
+
+            def __init__(self, cfg):
+                self.use_glossary = True
+
+            def build_glossary(self, items):
+                return [{"src": "先生", "zh": "老师", "manual": False}], []
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            with mock.patch.object(pipeline, "Translator", Fake):
+                terms, _ = pipeline.prepare_glossary(src, self._docs(20), self.CFG)
+            self.assertEqual(terms[0]["src"], "先生")
+            self.assertTrue(store.glossary_path(src).is_file(), "自动提取也要落盘")
+            self.assertEqual(store.load_glossary(src)["based_on"]["count"], 20)
+
+    def test_translate_box_only_sends_hits(self):
+        from unittest import mock
+        from manga_trans import pipeline
+        doc = self._docs(2)[0]
+        seen = {}
+
+        class Fake:
+            def __init__(self, cfg):
+                pass
+
+            def translate(self, items, glossary=None, should_stop=None, context=""):
+                seen["glossary"] = glossary
+                return {1: "译"}, []
+
+        with mock.patch.object(pipeline, "Translator", Fake):
+            pipeline.translate_box(doc, doc.boxes[0], self.CFG,
+                                   glossary=[{"src": "せりふ0", "zh": "台词0"},
+                                             {"src": "無関係", "zh": "无关"}])
+        self.assertEqual([g["src"] for g in seen["glossary"]], ["せりふ0"])
+
+
+class GlossaryApiTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from fastapi.testclient import TestClient
+        from manga_trans.web.app import app
+        cls.client = TestClient(app)
+
+    @staticmethod
+    def _book(td: str, n: int = 10) -> Path:
+        src = Path(td) / "src"
+        src.mkdir()
+        # 术语表统计走的是目录里的图片，不是页面 JSON——只写 JSON 的话这一页不算数。
+        # 建个占位文件即可：list_images 只看后缀，不打开图片。
+        (src / "p1.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+        doc = PageDoc(page="p1.jpg", width=10, height=10)
+        for i in range(n):
+            doc.boxes.append(TextBox(id=i + 1, polygon=[[0, 0], [2, 0], [2, 2], [0, 2]],
+                                     src_text=f"行{i}"))
+        store.save_page(src, doc)
+        return src
+
+    def test_get_reports_current_count(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = self._book(td, 5)
+            r = self.client.get("/api/glossary", params={"dir": str(src)})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["current"]["count"], 5)
+            self.assertEqual(r.json()["terms"], [])
+
+    def test_put_marks_only_changed_entries_manual(self):
+        """打开面板原样保存一次，不能把整张表都变成「手改」，否则再也刷不新。"""
+        with tempfile.TemporaryDirectory() as td:
+            src = self._book(td, 2)
+            store.save_glossary(src, {"terms": [
+                {"src": "先生", "zh": "老师", "manual": False},
+                {"src": "課長", "zh": "科长", "manual": False}]})
+            r = self.client.put("/api/glossary", json={"dir": str(src), "terms": [
+                {"src": "先生", "zh": "老师"},
+                {"src": "課長", "zh": "课长"}]})
+            self.assertEqual(r.status_code, 200, r.text)
+            got = {t["src"]: t for t in store.load_glossary(src)["terms"]}
+            self.assertFalse(got["先生"]["manual"])
+            self.assertTrue(got["課長"]["manual"])
+
+    def test_put_drops_blank_rows(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = self._book(td, 1)
+            r = self.client.put("/api/glossary", json={"dir": str(src), "terms": [
+                {"src": "  ", "zh": "x"}, {"src": "y", "zh": ""}]})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(store.load_glossary(src)["terms"], [])
+
+    def test_build_without_api_key_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = self._book(td, 10)
+            real = cfg_mod.load_config
+            cfg = json.loads(json.dumps(cfg_mod.DEFAULTS))
+            cfg["api"]["api_key"] = ""
+            cfg_mod.load_config = lambda: cfg
+            try:
+                r = self.client.post("/api/glossary/build", json={"dir": str(src)})
+            finally:
+                cfg_mod.load_config = real
+            self.assertEqual(r.status_code, 400, r.text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

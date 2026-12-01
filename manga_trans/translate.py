@@ -31,6 +31,22 @@ GLOSSARY_PROMPT = """你是漫画汉化组的术语校对。下面是一话漫�
 只输出 JSON：{"terms":[{"src":"原文","zh":"中文","note":"可选说明"}]}
 没有则输出 {"terms":[]}。不要输出任何其他内容。"""
 
+# 一次提取最多送多少条对白。整本几百条全送会把提示词撑得太长，而术语分布本来
+# 就偏前——人名、称谓几乎都在开头几页就出场了。
+GLOSSARY_SAMPLE = 120
+
+
+def filter_glossary(glossary: list[dict], text: str) -> list[dict]:
+    """只保留真正出现在这段原文里的术语。
+
+    单框重翻一次也就十几个字，把整本两百条术语全塞进请求体是白烧 token，
+    还会稀释真正相关那几条的权重。实测命中通常 0~3 条。
+    """
+    if not glossary or not text:
+        return []
+    low = text.lower()
+    return [g for g in glossary if g.get("src") and (g["src"] in text or g["src"].lower() in low)]
+
 
 class TranslateError(RuntimeError):
     pass
@@ -103,18 +119,38 @@ class Translator:
         raise TranslateError(f"翻译请求失败：{last}")
 
     # ------------------------------------------------------------ 术语表
-    def build_glossary(self, items: list[dict]) -> list[dict]:
+    def build_glossary(self, items: list[dict]) -> tuple[list[dict], list[str]]:
+        """提取术语表，返回 (terms, warnings)。
+
+        以前失败时是 `except: return []`——「本来就没有术语」和「提取挂了」在界面上
+        长得一模一样，用户没法判断要不要重试，只能看到一句「术语 0 条」。
+        """
         if not items:
-            return []
-        sample = items if len(items) <= 120 else items[:120]
+            return [], ["没有可提取的原文，先把整本识别一遍"]
+        sample = items if len(items) <= GLOSSARY_SAMPLE else items[:GLOSSARY_SAMPLE]
         lines = [f"[{i+1}] {it['text']}" for i, it in enumerate(sample)]
         try:
             raw = self._chat(GLOSSARY_PROMPT, "\n".join(lines))
             data = _extract_json(raw)
-            terms = data.get("terms", []) if isinstance(data, dict) else []
-            return [t for t in terms if isinstance(t, dict) and t.get("src") and t.get("zh")]
-        except Exception:
-            return []
+        except Exception as e:
+            return [], [f"术语提取失败：{e}"]
+        rows = data.get("terms", []) if isinstance(data, dict) else []
+        terms: list[dict] = []
+        seen: set[str] = set()
+        for t in rows:
+            if not isinstance(t, dict):
+                continue
+            src = str(t.get("src") or "").strip()
+            zh = str(t.get("zh") or "").strip()
+            if src and zh and src not in seen:
+                seen.add(src)
+                terms.append({"src": src, "zh": zh, "manual": False})
+        warns: list[str] = []
+        if len(sample) < len(items):
+            warns.append(f"只按前 {GLOSSARY_SAMPLE} 条对白提取（全书共 {len(items)} 条）")
+        if not terms:
+            warns.append("模型没有给出任何术语（本书可能确实没有专有名词）")
+        return terms, warns
 
     # ------------------------------------------------------------ 请求体
     @staticmethod

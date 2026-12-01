@@ -164,6 +164,57 @@ def save_page(src_dir: str | Path, doc: PageDoc) -> None:
     atomic_write_text(p, json.dumps(doc.to_dict(), ensure_ascii=False, indent=2))
 
 
+# ---------------------------------------------------------------- 术语表
+
+GLOSSARY_FILE = "glossary.json"
+
+
+def glossary_path(src_dir: str | Path) -> Path:
+    return meta_dir(src_dir) / GLOSSARY_FILE
+
+
+def empty_glossary() -> dict[str, Any]:
+    return {"terms": [], "based_on": {"count": 0, "pages": 0}, "extracted_at": 0.0, "model": ""}
+
+
+def load_glossary(src_dir: str | Path) -> dict[str, Any]:
+    """读整书术语表。读不动就当没有，不隔离也不抛。
+
+    这一点和页面 JSON 刻意不同：页面里有译文，丢了不可重建，所以坏文件要留档；
+    术语表随时能重提一份，为它抛异常挡住翻译反而因小失大。
+    """
+    p = glossary_path(src_dir)
+    if not p.is_file():
+        return empty_glossary()
+    try:
+        data = json.loads(p.read_text("utf-8"))
+    except Exception:
+        return empty_glossary()
+    if not isinstance(data, dict):
+        return empty_glossary()
+
+    out = empty_glossary()
+    for t in data.get("terms") or []:
+        if not isinstance(t, dict):
+            continue
+        src = str(t.get("src") or "").strip()
+        zh = str(t.get("zh") or "").strip()
+        if src and zh:
+            out["terms"].append({"src": src, "zh": zh, "manual": bool(t.get("manual"))})
+    based = data.get("based_on")
+    if isinstance(based, dict):
+        out["based_on"] = {"count": int(based.get("count") or 0), "pages": int(based.get("pages") or 0)}
+    out["extracted_at"] = float(data.get("extracted_at") or 0)
+    out["model"] = str(data.get("model") or "")
+    return out
+
+
+def save_glossary(src_dir: str | Path, data: dict[str, Any]) -> Path:
+    p = glossary_path(src_dir)
+    atomic_write_text(p, json.dumps(data, ensure_ascii=False, indent=2))
+    return p
+
+
 def output_path(src_dir: str | Path, page_name: str) -> Path:
     return project_dir(src_dir) / page_name
 

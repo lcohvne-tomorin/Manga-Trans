@@ -95,6 +95,14 @@
       <span>重新渲染</span>
     </button>
 
+    <button id="btnGlossary" class="btn ghost" type="button" title="整话术语表：把人名、称谓、专有名词钉死，整本 / 单页 / 单句都按同一套译法">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+      </svg>
+      <span>术语表</span>
+      <em class="gl-badge" id="glBadge">—</em>
+    </button>
+
     <div class="divider-v"></div>
 
     <button id="btnTheme" class="btn icon-only ghost" type="button" title="切换浅色 / 深色主题" aria-label="切换主题">
@@ -548,13 +556,9 @@
           </div>
         </div>
 
-        <label class="chk-row mt-12">
-          <input type="checkbox" id="cGlossary">
-          <div>
-            <div>启用整话术语表</div>
-            <div class="hint-inline">先提取本话人名/称谓/专有名词再翻译，提升一致性（多 1 次 API 调用）。</div>
-          </div>
-        </label>
+        <div class="hint-inline mt-12">
+          术语表已移到顶栏「术语表」按钮：那里能查看译法、手工修改、重新提取，也能关掉自动提取。
+        </div>
       </div>
 
       <div class="tab-pane" data-pane="layout" hidden>
@@ -745,6 +749,34 @@
       <div class="row-gap">
         <button class="btn ghost" id="confirmCancel" type="button">取消</button>
         <button class="btn primary" id="confirmOk" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 整话术语表 -->
+<div class="modal" id="glossaryModal" hidden>
+  <div class="modal-box narrow">
+    <div class="modal-head">
+      <span>整话术语表</span>
+      <div class="modal-head-actions">
+        <button class="btn ghost sm" id="glBuild" type="button">提取</button>
+        <button class="btn ghost sm" id="glClose" type="button">关闭</button>
+      </div>
+    </div>
+    <div class="gl-body">
+      <div class="gl-status" id="glStatus">还没有术语表</div>
+      <label class="chk-row gl-switch">
+        <input type="checkbox" id="glUse">
+        <div>
+          <div>没有术语表时自动提取</div>
+          <div class="hint-inline">关掉后只有手动点「提取」才会生成。已有术语表时无论如何都不会再自动调用 API。</div>
+        </div>
+      </label>
+      <div class="gl-list" id="glList"></div>
+      <div class="gl-foot">
+        <button class="btn ghost sm" id="glAdd" type="button">添加一行</button>
+        <button class="btn primary sm" id="glSave" type="button">保存</button>
       </div>
     </div>
   </div>

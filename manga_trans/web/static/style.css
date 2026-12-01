@@ -2356,3 +2356,125 @@ details.collapsible:not([open]) > summary::after {
     display: none;
   }
 }
+
+/* ---------------------------------------------------------------- 整话术语表 */
+
+/* 顶栏按钮右侧的小徽标：87 = 已提取条数；87/94 = 与当前全书对白数不一致；— = 还没提取 */
+.gl-badge {
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-style: normal;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 15px;
+  background: var(--bg-hover);
+  color: var(--muted);
+}
+#btnGlossary.has-gl .gl-badge {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+#btnGlossary.is-stale .gl-badge {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.gl-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 18px 16px;
+  max-height: min(64vh, 580px);
+}
+
+.gl-status {
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-line;
+}
+.gl-status.stale {
+  border-color: transparent;
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.gl-switch {
+  margin: 0;
+}
+
+.gl-list {
+  flex: 1;
+  min-height: 84px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 2px;
+}
+
+.gl-empty {
+  padding: 26px 0;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.gl-row {
+  display: grid;
+  grid-template-columns: 1fr 12px 1fr 22px;
+  align-items: center;
+  gap: 6px;
+}
+.gl-row input {
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 12.5px;
+  font-family: inherit;
+}
+.gl-row input:focus {
+  outline: none;
+  border-color: var(--accent-border);
+}
+/* 手改过的条目描边标出来——重新提取时它们不会被模型覆盖 */
+.gl-row input.gl-manual {
+  border-color: var(--accent-border);
+}
+.gl-arrow {
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+.gl-del {
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.gl-del:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.gl-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
