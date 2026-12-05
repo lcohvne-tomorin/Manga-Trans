@@ -2793,11 +2793,16 @@ function bind() {
 
   $("btnDelete").onclick = () => deleteSelectedBoxes();
 
-  // 批量操作条（框选多个框时出现）
-  $("btnMultiDelete").onclick = () => deleteSelectedBoxes();
-  $("btnMultiClear").onclick = () => selectBox(null);
-  $("btnMultiEnable").onclick = () => setSelectedEnabled(true);
-  $("btnMultiDisable").onclick = () => setSelectedEnabled(false);
+  // 批量操作条（框选多个框时出现）。用空值保护：万一浏览器缓存的 HTML 还是旧的
+  // （缺这几个节点），一个 TypeError 会把 bind() 后面所有绑定——包括键盘快捷键——全废掉。
+  const bindClick = (id, fn) => {
+    const el = $(id);
+    if (el) el.onclick = fn;
+  };
+  bindClick("btnMultiDelete", () => deleteSelectedBoxes());
+  bindClick("btnMultiClear", () => selectBox(null));
+  bindClick("btnMultiEnable", () => setSelectedEnabled(true));
+  bindClick("btnMultiDisable", () => setSelectedEnabled(false));
 
   $("pageImg").addEventListener("load", () => {
     const img = $("pageImg");
@@ -2875,8 +2880,12 @@ function bind() {
       applyEditor();
     } else if (k === "d") {
       // D = 删除选中框（框选后一次删掉一整批）
-      if (!S.doc || !S.selSet.size) return;
+      if (!S.doc) return;
       e.preventDefault();
+      if (!S.selSet.size) {
+        toast("先选中文框再按 D（在画布空白处按住左键拖可批量选）");
+        return;
+      }
       deleteSelectedBoxes();
     } else if (k === "t") {
       if (!S.doc || S.sel == null) return;
