@@ -128,16 +128,16 @@ class MangaOcrEngine:
             pass
 
         model = _Model.from_pretrained(str(local))
-        sd = _read_weights(local)
-        # 只在「模型要新键名、权重文件还是旧键名」时重映射。
-        # 反过来（transformers 4.x）强行重映射会把整批编码器权重变成 unexpected，
-        # 一加载就报"权重未完整加载"——依赖写 >=4.40 却装到 4.x 时会踩这条。
-        if _wants_split_encoder(model) and _uses_legacy_encoder_keys(sd):
-            sd = _remap_state_dict(sd)
-        missing, _unexpected = model.load_state_dict(sd, strict=False)
-        still_missing = [k for k in missing if "encoder.layers" in k or "encoder.embeddings" in k]
-        if still_missing:
-            raise OcrError(f"manga-ocr 权重未完整加载：{still_missing[:3]}")
+        # 只在「模型要新键名」时读取并重映射权重；4.x 布局直接由 from_pretrained 完整加载，
+        # 避免重复从磁盘读一遍 400MB+ 权重文件。
+        if _wants_split_encoder(model):
+            sd = _read_weights(local)
+            if _uses_legacy_encoder_keys(sd):
+                sd = _remap_state_dict(sd)
+            missing, _unexpected = model.load_state_dict(sd, strict=False)
+            still_missing = [k for k in missing if "encoder.layers" in k or "encoder.embeddings" in k]
+            if still_missing:
+                raise OcrError(f"manga-ocr 权重未完整加载：{still_missing[:3]}")
 
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -350,13 +350,12 @@ def get_engine(lang: str):
     with _LOCK:
         if lang in _ENGINES:
             return _ENGINES[lang]
-        if lang in _ENGINE_ERRORS:
-            raise OcrError(_ENGINE_ERRORS[lang])
         try:
             eng = MangaOcrEngine() if lang == "ja" else RapidOcrEngine()
-        except Exception as e:  # 模型下载失败等
+        except Exception as e:  # 模型下载失败等：记入状态但允许后续重试（例如配好网络后）
             _ENGINE_ERRORS[lang] = f"{lang} OCR 引擎初始化失败：{e}"
             raise OcrError(_ENGINE_ERRORS[lang]) from e
+        _ENGINE_ERRORS.pop(lang, None)
         _ENGINES[lang] = eng
         return eng
 

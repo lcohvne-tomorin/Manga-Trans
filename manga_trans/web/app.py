@@ -291,8 +291,8 @@ def open_dir(req: OpenReq):
 def get_page(dir: str, name: str, prepare: int = 0):
     src = Path(dir)
     doc = store.load_page(src, name)
-    if doc is None and _job_is_running():
-        raise HTTPException(409, "批量任务运行中，这一页还没初始化，等任务结束再打开。")
+    if (doc is None or prepare) and _job_is_running():
+        raise HTTPException(409, "批量任务运行中，请等待任务完成后再初始化或重新检测页面。")
     if doc is None or prepare:
         doc = pipeline.prepare_page(src, name, cfg_mod.load_config(), force_detect=bool(prepare and doc))
     if doc is None:
@@ -355,10 +355,12 @@ def render_page(req: PageReq):
         raise HTTPException(404, "还没有这一页的数据，请先识别")
     try:
         cfg = cfg_mod.load_config()
+        doc.updated_at = time.time()
         path = pipeline.render_doc(src, doc, cfg)
     except Exception as e:
         raise HTTPException(500, f"渲染失败：{e}")
     return {"ok": True, "out": str(path), "version": int(path.stat().st_mtime),
+            "updated_at": doc.updated_at,
             "rendered": bool(doc.rendered),
             "sizes": {str(b.id): int(b.fit_size) for b in doc.boxes},
             "areas": {str(b.id): list(render_mod.area_for(b.style, b.polygon, cfg)) for b in doc.boxes}}
@@ -389,12 +391,15 @@ def reocr(req: OcrReq):
     if box is None:
         raise HTTPException(404, "框不存在")
     img = det.load_image(str(src / req.name))
-    engine = ocr_mod.get_engine(doc.lang or "ja")
+    lang = doc.lang or "ja"
+    engine = ocr_mod.get_engine(lang)
     try:
         crop = ocr_mod.crop_text_region(img, box.polygon)
-        # 走 recognize_block 而不是 recognize：一块里可能有多行文字，
-        # 整块压成 224×224 会糊成一团（见 ocr.split_text_block 的注释）。
-        text = ocr_mod.recognize_block(engine, [crop])[0]
+        # 日文走 recognize_block 切行切块，英文保持 RapidOCR 整块阅读顺序拼接
+        if lang == "ja":
+            text = ocr_mod.recognize_block(engine, [crop])[0]
+        else:
+            text = engine.recognize(crop).strip()
     except Exception as e:
         raise HTTPException(500, str(e))
     return {"text": text}
@@ -412,9 +417,10 @@ def reocr_page(req: PageReq):
     src = Path(req.dir)
     doc = store.load_page(src, req.name)
     if doc is None or not doc.boxes:
-        raise HTTPException(400, "这一页还没有文本框，请先点「重新识别」检测气泡")
+        raise HTTPException(400, "这一页还没有文本框，请先点「重新检测」检测气泡")
     try:
         img = det.load_image(str(src / req.name))
+        doc.updated_at = time.time()
         # 框是用户自己的：这次读不出字的块保留原原文，不抹掉手打的内容
         doc = pipeline.ocr_and_save(src, doc, img, cfg_mod.load_config(),
                                     keep_existing_text=True)
@@ -456,8 +462,9 @@ def translate_box(req: TranslateReq):
         raise HTTPException(502, f"模型没有返回译文{more}")
     box.tgt_text = zh
     box.status = "translated"
+    doc.updated_at = time.time()
     store.save_page(src, doc)
-    return {"ok": True, "zh": zh, "box": box.to_dict(), "warnings": warns}
+    return {"ok": True, "zh": zh, "box": box.to_dict(), "warnings": warns, "updated_at": doc.updated_at}
 
 
 # ---------------------------------------------------------------- 术语表
@@ -623,12 +630,18 @@ def add_box(req: AddBoxReq):
     )
     try:
         crop = ocr_mod.crop_text_region(img, poly)
-        box.src_text = ocr_mod.get_engine(doc.lang or "ja").recognize(crop).strip()
+        lang = doc.lang or "ja"
+        engine = ocr_mod.get_engine(lang)
+        if lang == "ja":
+            box.src_text = ocr_mod.recognize_block(engine, [crop])[0].strip()
+        else:
+            box.src_text = engine.recognize(crop).strip()
         if box.src_text:
             box.status = "ocr"
     except Exception:
         box.src_text = ""
     doc.boxes.append(box)
+    doc.updated_at = time.time()
     store.save_page(src, doc)
     payload = _doc_payload(src, doc)
     payload["ok"] = True
@@ -706,12 +719,9 @@ def _run_job(req: RunReq) -> None:
 
         if req.mode in ("full", "ocr"):
             # 检测是纯 OpenCV 的 CPU 计算（调用期间释放 GIL），OCR 模型不是线程安全的。
-            # 所以分成两段：多线程只做「检测」，OCR 回到主线程串行做。
-            # 检测占单页耗时约 70%，这一步是批量识别提速的主要来源。
+            # 使用有界滑动窗口并行检测并按页序立即送去串行 OCR，处理完立刻释放原图，
+            # 既保留并行加速又避免整本原图常驻内存。
             workers = _detect_workers(total)
-            per_page: dict[str, PageDoc] = {}
-            detect_imgs: dict[str, Any] = {}
-            failed_names: set[str] = set()
 
             def _detect_one(p):
                 """返回 (页名, doc, img, 错误)。错误按页带回来，并行时才说得清是哪页挂了。"""
@@ -724,71 +734,20 @@ def _run_job(req: RunReq) -> None:
                 except Exception as e:
                     return p.name, None, None, e
 
-            if workers > 1:
-                from concurrent.futures import ThreadPoolExecutor, as_completed
-                with ThreadPoolExecutor(max_workers=workers,
-                                        initializer=_limit_cv_threads) as pool:
-                    futs = [pool.submit(_detect_one, p) for p in imgs]
-                    finished = 0
-                    for fut in as_completed(futs):
-                        _check_stop()
-                        finished += 1
-                        try:
-                            name, doc, img, err = fut.result()
-                        except _Cancelled:
-                            for f in futs:
-                                f.cancel()
-                            raise
-                        if err is not None:
-                            failed_names.add(name)
-                            _fail_page(name, "识别", err)
-                        elif doc is not None:
-                            per_page[name] = doc
-                            if img is not None:
-                                detect_imgs[name] = img
-                        _progress("识别", finished, total,
-                                  f"检测中 {finished}/{total} 页（{workers} 线程并行）")
-            else:
-                for i, p in enumerate(imgs, 1):
-                    _check_stop()
-                    _progress("识别", i, total, f"{p.name} 检测+识别中")
-                    try:
-                        name, doc, img, err = _detect_one(p)
-                    except _Cancelled:
-                        raise
-                    if err is not None:
-                        failed_names.add(name)
-                        _fail_page(name, "识别", err)
-                        continue
-                    if doc is not None:
-                        per_page[name] = doc
-                        if img is not None:
-                            detect_imgs[name] = img
-
-            # 第二步：OCR（串行，模型只加载一份），顺序按目录里的页序
-            for i, p in enumerate(imgs, 1):
-                _check_stop()
-                doc = per_page.get(p.name)
+            def _ocr_page(i: int, p: Path, doc: PageDoc | None, img: Any) -> None:
                 if doc is None:
-                    # 检测阶段已经记过失败的页别重复计数
-                    if p.name not in failed_names:
-                        _fail_page(p.name, "识别", RuntimeError("检测结果缺失"))
-                    continue
-                img = detect_imgs.pop(p.name, None)
+                    _fail_page(p.name, "识别", RuntimeError("检测结果缺失"))
+                    return
                 if img is None:
-                    # 「仅批量识别」的语义就是「重新识别文字」，所以对已经识别过的页
-                    # 也要再跑一遍 OCR——检测框、手调过的位置、译文全部保留，
-                    # 只把原文按新算法重算。以前这里直接复用旧数据，用户调完识别逻辑
-                    # 点批量识别会发现什么都没变（正是「调了参数没效果」的来源）。
                     if req.mode == "ocr" and doc.boxes:
                         try:
                             img = det.load_image(str(src / p.name))
                         except Exception as e:
                             _fail_page(p.name, "识别", e)
-                            continue
+                            return
                     else:
                         docs.append(doc)
-                        continue
+                        return
                 try:
                     _progress("识别", i, total, f"{p.name} 识别文字中（{i}/{total}）")
                     docs.append(pipeline.ocr_and_save(
@@ -799,6 +758,52 @@ def _run_job(req: RunReq) -> None:
                     raise
                 except Exception as e:
                     _fail_page(p.name, "识别", e)
+                finally:
+                    img = None
+
+            if workers > 1:
+                from collections import deque
+                from concurrent.futures import ThreadPoolExecutor
+
+                window = max(workers * 2, 4)
+                with ThreadPoolExecutor(max_workers=workers,
+                                        initializer=_limit_cv_threads) as pool:
+                    pending: deque[tuple[Path, Any]] = deque()
+                    it = iter(imgs)
+                    for _ in range(min(window, total)):
+                        p0 = next(it, None)
+                        if p0 is None:
+                            break
+                        pending.append((p0, pool.submit(_detect_one, p0)))
+
+                    i = 0
+                    try:
+                        while pending:
+                            _check_stop()
+                            p, fut = pending.popleft()
+                            i += 1
+                            name, doc, img, err = fut.result()
+                            nxt = next(it, None)
+                            if nxt is not None:
+                                pending.append((nxt, pool.submit(_detect_one, nxt)))
+                            if err is not None:
+                                _fail_page(name, "识别", err)
+                                continue
+                            _ocr_page(i, p, doc, img)
+                    except _Cancelled:
+                        for _, f in pending:
+                            f.cancel()
+                        raise
+            else:
+                for i, p in enumerate(imgs, 1):
+                    _check_stop()
+                    _progress("识别", i, total, f"{p.name} 检测+识别中")
+                    name, doc, img, err = _detect_one(p)
+                    if err is not None:
+                        _fail_page(name, "识别", err)
+                        continue
+                    _ocr_page(i, p, doc, img)
+
             with _JOB_LOCK:
                 done = JOB["failed"]
             _progress("识别", total, total,

@@ -112,8 +112,16 @@ def _bring_to_front(hwnd: int) -> bool:
         u.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002)
         # 任务栏闪一下，万一是被全屏程序挡着也有提示
         try:
-            info = (ctypes.c_uint * 12)(0, 0, 0, 0, 0, 0, 0, 0, 0x00000002 | 0x00000004, 0, 0, 0)
-            info[0] = ctypes.sizeof(info)
+            class _FlashInfo(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.UINT),
+                    ("hwnd", wintypes.HWND),
+                    ("dwFlags", wintypes.DWORD),
+                    ("uCount", wintypes.UINT),
+                    ("dwTimeout", wintypes.DWORD),
+                ]
+
+            info = _FlashInfo(ctypes.sizeof(_FlashInfo), hwnd, 0x00000002 | 0x00000004, 3, 0)
             u.FlashWindowEx(ctypes.byref(info))
         except Exception:
             pass
@@ -197,8 +205,7 @@ def _show_dialog(title: str, initial: str) -> str | None:
 
     ole32.CoInitializeEx.restype = ctypes.c_long
     hr = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
-    if hr not in (0, 1):  # S_OK / S_FALSE；RPC_E_CHANGED_MODE 也继续试
-        pass
+    co_inited = hr in (0, 1)  # S_OK / S_FALSE；RPC_E_CHANGED_MODE 时不可配对 CoUninitialize
     try:
         pfd = ctypes.c_void_p()
         clsid = _guid("{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}")  # FileOpenDialog
@@ -249,7 +256,7 @@ def _show_dialog(title: str, initial: str) -> str | None:
             item = _Vtbl(psi.value)
             try:
                 get_name = item.call(
-                    5, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_wchar_p)
+                    5, ctypes.c_long, ctypes.c_uint, ctypes.POINTER(ctypes.c_wchar_p)
                 )
                 name = ctypes.c_wchar_p()
                 hr = get_name(SIGDN_FILESYSPATH, ctypes.byref(name))
@@ -263,7 +270,8 @@ def _show_dialog(title: str, initial: str) -> str | None:
         finally:
             dlg.call(2, ctypes.c_ulong)()      # Release
     finally:
-        ole32.CoUninitialize()
+        if co_inited:
+            ole32.CoUninitialize()
 
 
 def _tk_fallback(title: str, initial: str) -> str | None:

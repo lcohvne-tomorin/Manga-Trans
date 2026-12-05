@@ -1587,5 +1587,263 @@ class GlossaryApiTest(unittest.TestCase):
             self.assertEqual(r.status_code, 400, r.text)
 
 
+class ReviewFixRegressionTest(unittest.TestCase):
+    """2026-12-05 全面审阅修复回归测试。"""
+
+    def test_detect_only_never_calls_ocr_and_ocr_and_save_detects_lang(self):
+        from unittest import mock
+        from manga_trans import ocr as ocr_mod
+        from manga_trans import pipeline as pl
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            Image.new("RGB", (120, 160), "white").save(src / "p1.jpg")
+            cfg = json.loads(json.dumps(cfg_mod.DEFAULTS))
+
+            with mock.patch.object(ocr_mod, "get_engine", side_effect=AssertionError("并行检测阶段不该调 OCR")):
+                doc, img = pl.detect_only(src, "p1.jpg", cfg)
+            self.assertEqual(doc.lang, "")
+            self.assertIsNotNone(img)
+
+            class FakeEng:
+                def recognize(self, crop):
+                    return "Hello world"
+
+                def recognize_batch(self, imgs):
+                    return ["Hello world" for _ in imgs]
+
+            doc.boxes.append(TextBox(id=1, polygon=[[10, 10], [80, 10], [80, 50], [10, 50]]))
+            with mock.patch.object(ocr_mod, "get_engine", return_value=FakeEng()):
+                pl.ocr_and_save(src, doc, img, cfg)
+            self.assertEqual(doc.lang, "en")
+
+    def test_translate_docs_returns_loaded_terms(self):
+        from unittest import mock
+        from manga_trans import pipeline as pl
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            (src / "p1.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+            store.save_glossary(src, {"terms": [{"src": "先生", "zh": "老师", "manual": True}]})
+            doc = PageDoc(page="p1.jpg", width=100, height=100, lang="ja", boxes=[
+                TextBox(id=1, polygon=[[0, 0], [10, 0], [10, 10], [0, 10]], src_text="先生、おはよう"),
+            ])
+
+            class Fake:
+                def __init__(self, cfg):
+                    pass
+
+                def translate(self, items, glossary=None, should_stop=None, context=""):
+                    return {1: "老师，早"}, []
+
+            with mock.patch.object(pl, "Translator", Fake):
+                _, _, gl = pl.translate_docs(src, [doc], {"api": {}})
+            self.assertEqual(len(gl), 1)
+            self.assertEqual(gl[0]["zh"], "老师")
+
+    def test_page_prepare_is_rejected_while_job_runs(self):
+        from fastapi.testclient import TestClient
+        from manga_trans.web import app as web
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            src.mkdir()
+            Image.new("RGB", (40, 40), "white").save(src / "p1.jpg")
+            store.save_page(src, PageDoc(page="p1.jpg", width=40, height=40, boxes=[]))
+
+            c = TestClient(web.app)
+            with web._JOB_LOCK:
+                web.JOB["running"] = True
+            try:
+                r = c.get("/api/page", params={"dir": str(src), "name": "p1.jpg", "prepare": 1})
+            finally:
+                with web._JOB_LOCK:
+                    web.JOB["running"] = False
+            self.assertEqual(r.status_code, 409)
+
+    def test_render_and_translate_box_bump_updated_at(self):
+        from unittest import mock
+        from fastapi.testclient import TestClient
+        from manga_trans import pipeline as pl
+        from manga_trans.web import app as web
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            src.mkdir()
+            Image.new("RGB", (120, 120), "white").save(src / "p1.jpg")
+            doc = PageDoc(page="p1.jpg", width=120, height=120, lang="ja", boxes=[
+                TextBox(id=1, polygon=[[10, 10], [100, 10], [100, 100], [10, 100]],
+                        src_text="おはよう", tgt_text="早"),
+            ])
+            doc.updated_at = 100.0
+            store.save_page(src, doc)
+
+            c = TestClient(web.app)
+            r1 = c.post("/api/page/render", json={"dir": str(src), "name": "p1.jpg"})
+            self.assertEqual(r1.status_code, 200, r1.text)
+            ts1 = r1.json()["updated_at"]
+            self.assertGreater(ts1, 100.0)
+            self.assertAlmostEqual(store.load_page(src, "p1.jpg").updated_at, ts1, places=3)
+
+            real_load_cfg = web.cfg_mod.load_config
+            cfg = json.loads(json.dumps(cfg_mod.DEFAULTS))
+            cfg["api"]["api_key"] = "sk-test"
+            web.cfg_mod.load_config = lambda: cfg
+            try:
+                with mock.patch.object(pl, "translate_box", return_value=("早上好", [])):
+                    r2 = c.post("/api/page/translate",
+                                json={"dir": str(src), "name": "p1.jpg", "box_id": 1})
+            finally:
+                web.cfg_mod.load_config = real_load_cfg
+            self.assertEqual(r2.status_code, 200, r2.text)
+            ts2 = r2.json()["updated_at"]
+            self.assertGreaterEqual(ts2, ts1)
+            self.assertAlmostEqual(store.load_page(src, "p1.jpg").updated_at, ts2, places=3)
+
+    def test_addbox_uses_block_for_ja_and_reocr_uses_recognize_for_en(self):
+        from unittest import mock
+        from fastapi.testclient import TestClient
+        from manga_trans import ocr as ocr_mod
+        from manga_trans.web import app as web
+
+        c = TestClient(web.app)
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            src.mkdir()
+            Image.new("RGB", (120, 120), "white").save(src / "ja.jpg")
+            Image.new("RGB", (120, 120), "white").save(src / "en.jpg")
+            store.save_page(src, PageDoc(page="ja.jpg", width=120, height=120, lang="ja", boxes=[]))
+            store.save_page(src, PageDoc(page="en.jpg", width=120, height=120, lang="en", boxes=[
+                TextBox(id=1, polygon=[[10, 10], [100, 10], [100, 100], [10, 100]]),
+            ]))
+
+            class JaEng:
+                def recognize(self, crop):
+                    raise AssertionError("addbox 日文应走 recognize_block")
+
+            class EnEng:
+                def recognize(self, crop):
+                    return "Hello world"
+
+            with mock.patch.object(ocr_mod, "get_engine", return_value=JaEng()), \
+                 mock.patch.object(ocr_mod, "recognize_block", return_value=["测试文本"]) as rb:
+                r_add = c.post("/api/page/addbox",
+                               json={"dir": str(src), "name": "ja.jpg", "x": 10, "y": 10, "w": 60, "h": 60})
+            self.assertEqual(r_add.status_code, 200, r_add.text)
+            self.assertEqual(rb.call_count, 1)
+            self.assertEqual(r_add.json()["box"]["src_text"], "测试文本")
+
+            with mock.patch.object(ocr_mod, "get_engine", return_value=EnEng()), \
+                 mock.patch.object(ocr_mod, "recognize_block", side_effect=AssertionError("英文单框不应走日文切块")):
+                r_ocr = c.post("/api/page/ocr",
+                               json={"dir": str(src), "name": "en.jpg", "box_id": 1})
+            self.assertEqual(r_ocr.status_code, 200, r_ocr.text)
+            self.assertEqual(r_ocr.json()["text"], "Hello world")
+
+    def test_erase_local_crop_preserves_outside_and_erases_inside(self):
+        # 背景标成蓝色，框外保持纯蓝，框内深色文字被擦成白色且未触及框外
+        img = np.full((200, 200, 3), (40, 80, 200), dtype=np.uint8)
+        img[50:150, 50:150] = (255, 255, 255)
+        img[90:110, 80:120] = (0, 0, 0)
+        orig = img.copy()
+        box = TextBox(id=1, polygon=[[50, 50], [150, 50], [150, 150], [50, 150]])
+        render.erase(img, box, cfg_mod.DEFAULTS)
+
+        # 远在框+pad 之外的像素一个字节都不许动
+        self.assertTrue(np.array_equal(img[:30, :], orig[:30, :]))
+        self.assertTrue(np.array_equal(img[170:, :], orig[170:, :]))
+        # 框内原有黑字笔画应被擦净
+        self.assertGreater(int(img[95:105, 90:110].min()), 200)
+
+        # 强制笔画修补路径同样生效且不改框外
+        img2 = np.full((200, 200, 3), (40, 80, 200), dtype=np.uint8)
+        img2[50:150, 50:150] = (230, 230, 230)
+        img2[95:105, 90:110] = (10, 10, 10)
+        cfg_inpaint = json.loads(json.dumps(cfg_mod.DEFAULTS))
+        cfg_inpaint["render"]["bg_mode"] = "inpaint"
+        render.erase(img2, box, cfg_inpaint)
+        self.assertTrue(np.array_equal(img2[:30, :], orig[:30, :]))
+        self.assertGreater(int(img2[98:102, 95:105].min()), 180)
+
+    def test_ocr_get_engine_retries_after_failure(self):
+        from unittest import mock
+        from manga_trans import ocr as ocr_mod
+
+        old_eng = ocr_mod._ENGINES.pop("en", None)
+        old_err = ocr_mod._ENGINE_ERRORS.pop("en", None)
+        calls = {"n": 0}
+
+        def fake_ctor():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("transient error")
+            return "ok-engine"
+
+        try:
+            with mock.patch.object(ocr_mod, "RapidOcrEngine", side_effect=fake_ctor):
+                with self.assertRaises(ocr_mod.OcrError):
+                    ocr_mod.get_engine("en")
+                self.assertIn("en", ocr_mod.engine_status())
+                got = ocr_mod.get_engine("en")
+                self.assertEqual(got, "ok-engine")
+                self.assertEqual(ocr_mod.engine_status().get("en"), "ready")
+        finally:
+            ocr_mod._ENGINES.pop("en", None)
+            ocr_mod._ENGINE_ERRORS.pop("en", None)
+            if old_eng is not None:
+                ocr_mod._ENGINES["en"] = old_eng
+            if old_err is not None:
+                ocr_mod._ENGINE_ERRORS["en"] = old_err
+
+    def test_translate_tolerates_non_numeric_id(self):
+        from manga_trans import translate as tr_mod
+
+        class Fake(tr_mod.Translator):
+            def _chat(self, system, user):
+                return '{"items":[{"id":"oops","zh":"坏"},{"id":1,"zh":"好"}]}'
+
+        tr = Fake({"api": {"base_url": "http://local", "api_key": "sk-test", "model": "m"}})
+        got, warns = tr.translate([{"id": 1, "text": "a", "page": "p1.jpg"}], [])
+        self.assertEqual(got, {1: "好"})
+        self.assertEqual(warns, [])
+
+    def test_textbox_empty_polygon_is_safe(self):
+        b = TextBox(id=1, polygon=[])
+        self.assertEqual(b.rect, [0, 0, 0, 0])
+        self.assertEqual(b.area, 1)
+
+    def test_load_blacklist_refreshes_when_file_changes(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_path = store.BLACKLIST_PATH
+            old_cache = store._BL_CACHE
+            old_stamp = store._BL_STAMP
+            p = Path(td) / "sfx_blacklist.yaml"
+            p.write_text("exact:\n  - CUSTOMSFX1\n", encoding="utf-8")
+            store.BLACKLIST_PATH = p
+            store._BL_CACHE = None
+            store._BL_STAMP = None
+            try:
+                self.assertTrue(store.is_sfx("CUSTOMSFX1"))
+                self.assertFalse(store.is_sfx("CUSTOMSFX2"))
+                p.write_text("exact:\n  - CUSTOMSFX2\n", encoding="utf-8")
+                # 避免同一时间戳粒度的文件系统不推进 mtime_ns
+                st = p.stat()
+                os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+                self.assertTrue(store.is_sfx("CUSTOMSFX2"))
+            finally:
+                store.BLACKLIST_PATH = old_path
+                store._BL_CACHE = old_cache
+                store._BL_STAMP = old_stamp
+
+    def test_app_js_modal_guard_and_autorender_clear_rule(self):
+        js = (ROOT / "manga_trans" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+        m = re.search(r"anyModalOpen\s*=\s*!\[([^\]]+)\]", js)
+        self.assertIsNotNone(m)
+        self.assertIn('"glossaryModal"', m.group(1))
+        self.assertIn("if (!hasActive && !S.outExists && !S.doc.rendered) return;", js)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

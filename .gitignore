@@ -10,7 +10,8 @@ data/fonts/
 # 环境变量方式存 key 时可能出现的文件
 .env
 .env.*
-# 译文输出目录 <源>_zh/ 及其 .mangatrans 元数据
+# 译文输出目录 [中国翻译]<源>/、<源>_zh/ 及其 .mangatrans 元数据
+\[中国翻译\]*/
 *_zh/
 .mangatrans/
 *.egg-info/

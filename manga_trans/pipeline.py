@@ -104,7 +104,8 @@ def detect_only(src_dir: str | Path, page_name: str, cfg: dict,
     if not boxes:
         doc.warnings.append("未检测到任何文字区域")
 
-    doc.lang = _page_lang(img, boxes, cfg)
+    forced = (cfg.get("source_lang") or "auto").lower()
+    doc.lang = forced if forced in ("ja", "en") else ""
     return doc, img
 
 
@@ -123,6 +124,8 @@ def ocr_and_save(src_dir: str | Path, doc: PageDoc, img, cfg: dict,
     手打过），重跑时如果这一块读不出字，就保留原来的原文，不把手上已有的东西抹掉。
     """
     src_dir = Path(src_dir)
+    if not doc.lang:
+        doc.lang = _page_lang(img, doc.boxes, cfg)
     engine = ocr_mod.get_engine(doc.lang)
 
     crops: list = []
@@ -315,7 +318,7 @@ def translate_docs(src_dir: str | Path, docs: list[PageDoc], cfg: dict,
     # 各塞 3 条一模一样的话，而界面从来不读 doc.warnings——纯粹是往下沉垃圾，
     # 而且重跑一次只增不减。这些消息走 translate_docs 的返回值，由调用方
     # 记进任务日志（/api/job 的 warnings + log）。
-    return result, warnings, glossary or []
+    return result, warnings, terms
 
 
 # ---------------------------------------------------------------- 单框重翻译

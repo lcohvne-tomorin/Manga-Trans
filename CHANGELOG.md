@@ -5,7 +5,7 @@
 
 ## 版本号规则
 
-**当前版本：v1.19.0**（唯一真值是 `manga_trans/__init__.py` 的 `__version__`，界面顶栏与 `/api/health` 都读它）。
+**当前版本：v1.19.1**（唯一真值是 `manga_trans/__init__.py` 的 `__version__`，界面顶栏与 `/api/health` 都读它）。
 
 | 变更类型 | 递增方式 | 示例 |
 |---|---|---|
@@ -34,6 +34,27 @@
 ## [Unreleased]
 
 （暂无）
+
+---
+
+## [1.19.1] - 2026-12-06
+
+全面代码审阅后的集中修复与底层加固（新增 11 条回归测试，128 条单测全绿）。
+
+### Fixed
+
+- **禁用最后一框或清空最后一句译文时成图不还原（P0）**：`runAutoRender()` 不再因已无有效译文框而直接跳过；只要输出成图已存在或 `rendered` 为真，仍会调用 `/api/page/render` 复制原图覆盖过期成图。
+- **并行检测触发非线程安全的 OCR 推理**：将 `_page_lang()` 从多线程 `detect_only()` 移至串行 `ocr_and_save()`，确保并行检测阶段为纯 OpenCV CPU 计算。
+- **批量翻译日志永远显示「术语 0 条」**：`translate_docs()` 返回值第 3 项由入参 `glossary or []` 改为实际加载/提取的 `terms`。
+- **后端写盘乐观锁与忙碌守卫补全**：`GET /api/page` 在任务运行中同时拦截 `prepare=1`（返回 409）；`render_page`、`reocr_page`、`translate_box`、`add_box` 写盘均推进并返回 `updated_at`。
+- **补框与单框重识别的日英 OCR 分流**：`add_box` 对日文走 `recognize_block` 避免多行横排压扁失真，`reocr` 对英文走 `engine.recognize` 保留词间空格。
+- **前端保存并发竞态与交互细节**：为 `saveDoc()` 增加串行化队列 `saveChain`，并补齐各操作点对 `saveDoc()` 返回值及 `updated_at` 的检查与同步；`anyModalOpen` 补入 `glossaryModal` 防止快捷键穿透；单框按 `E` 立即保存；设置页允许清空 API Key；同步过期文案并移除重复事件绑定。
+- **核心模块边界加固**：`ocr.get_engine()` 失败后允许重试且 `transformers` 4.x 布局跳过重复读权重；`translate._chat()` 复用 `httpx.Client`、显式处理 401/403 与重试退避，并安全解析非数字 `id`；`winpicker` 修复 64 位 `FLASHWINFO` 结构与 `CoUninitialize` 配对条件；`TextBox.rect`/`area` 支持空多边形；`store.load_blacklist()` 按 `mtime_ns` 自动刷新缓存；`.gitignore` 忽略 `[中国翻译]*/`。
+
+### Perf
+
+- **批量检测改用有界滑动窗口**：`_run_job()` 按页序滑动预取（`max(workers * 2, 4)`）并即时送去串行 OCR 后释放原图，避免整本高分原图常驻内存。
+- **擦除仅在局部包围盒上计算**：`render.erase()` 改为在 `polygon` 外接矩形外扩 `12px` 的局部区域构建掩码、采样背景并执行平涂或 `inpaint`，不再逐框分配整页数组。
 
 ---
 

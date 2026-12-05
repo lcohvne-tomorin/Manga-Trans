@@ -86,12 +86,16 @@ class TextBox:
 
     @property
     def rect(self) -> list[int]:
+        if not self.polygon:
+            return [0, 0, 0, 0]
         xs = [p[0] for p in self.polygon]
         ys = [p[1] for p in self.polygon]
         return [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)]
 
     @property
     def area(self) -> int:
+        if not self.polygon:
+            return 1
         xs = [p[0] for p in self.polygon]
         ys = [p[1] for p in self.polygon]
         return max(1, (max(xs) - min(xs)) * (max(ys) - min(ys)))

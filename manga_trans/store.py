@@ -45,6 +45,7 @@ DEFAULT_BLACKLIST = {
 }
 
 _BL_CACHE: dict[str, Any] | None = None
+_BL_STAMP: tuple[Path, bool, int] | None = None
 
 
 def _norm(text: str) -> str:
@@ -52,11 +53,16 @@ def _norm(text: str) -> str:
 
 
 def load_blacklist() -> dict[str, Any]:
-    global _BL_CACHE
-    if _BL_CACHE is not None:
+    global _BL_CACHE, _BL_STAMP
+    try:
+        st = BLACKLIST_PATH.stat()
+        stamp = (BLACKLIST_PATH, True, st.st_mtime_ns)
+    except OSError:
+        stamp = (BLACKLIST_PATH, False, 0)
+    if _BL_CACHE is not None and _BL_STAMP == stamp:
         return _BL_CACHE
     data = DEFAULT_BLACKLIST
-    if BLACKLIST_PATH.is_file():
+    if stamp[1]:
         try:
             loaded = yaml.safe_load(BLACKLIST_PATH.read_text("utf-8")) or {}
             if isinstance(loaded, dict):
@@ -70,6 +76,7 @@ def load_blacklist() -> dict[str, Any]:
         "exact": {_norm(t) for t in data["exact"]},
         "pattern": [re.compile(p) for p in data["pattern"]],
     }
+    _BL_STAMP = stamp
     return _BL_CACHE
 
 

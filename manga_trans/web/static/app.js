@@ -807,7 +807,7 @@ function startAreaDrag(ev, dir) {
     if (!moved) return;
     S.dirty = true;
     try {
-      await saveDoc();
+      if (!(await saveDoc())) return;
       const hasText = S.doc.boxes.some((x) => x.enabled && (x.tgt_text || "").trim());
       if (hasText) await quickRender();
     } catch (e) {
@@ -991,8 +991,7 @@ function renderOverview() {
       b.enabled = chk.checked;
       card.classList.toggle("disabled", !b.enabled);
       drawOverlay();
-      await saveDoc();
-      scheduleAutoRender(300);
+      if (await saveDoc()) scheduleAutoRender(300);
     });
     card.addEventListener("click", (e) => selectBox(b.id, e.ctrlKey || e.metaKey || e.shiftKey));
     list.appendChild(card);
@@ -1049,7 +1048,7 @@ function setDirSeg(dir) {
   const hint = $("dirHint");
   if (hint) {
     hint.hidden = d !== "v";
-    hint.textContent = d === "v" ? "竖排每列至少 4 字，译文按回车强制起新列" : "";
+    hint.textContent = d === "v" ? "竖排每列至少 2 字，译文按回车强制起新列" : "";
   }
 }
 
@@ -1154,21 +1153,23 @@ async function runAutoRender() {
   autoTimer = null;
   if (!autoRenderOn() || !S.doc || !S.cur || S.addMode) return;
   if ($("jobPill").classList.contains("running")) return;
-  if (!S.doc.boxes.some((b) => b.enabled && (b.tgt_text || "").trim())) return;
+  const hasActive = S.doc.boxes.some((b) => b.enabled && (b.tgt_text || "").trim());
+  if (!hasActive && !S.outExists && !S.doc.rendered) return;
   if (autoBusy) {
     scheduleAutoRender(300);
     return;
   }
   autoBusy = true;
   try {
-    await saveDoc();
+    if (!(await saveDoc())) return;
     const r = await api("/api/page/render", { dir: S.dir, name: S.cur });
     S.outExists = true;
     S.outVersion = r.version;
     S.doc.rendered = !!r.rendered;
+    if (r && typeof r.updated_at === "number") S.doc.updated_at = r.updated_at;
     applySizes(r);
     applyAreas(r);
-    if (S.mode !== "out") {
+    if (r.rendered && S.mode !== "out") {
       S.mode = "out";
       updateModeButtons();
     }
@@ -1187,7 +1188,9 @@ async function runAutoRender() {
   }
 }
 
-async function saveDoc() {
+let saveChain = Promise.resolve(true);
+
+async function _saveDocOnce() {
   if (!S.doc) return false;
   S.saveConflict = false;
   // 任务线程正在逐页写同一份 JSON，这时候保存就是两边互相覆盖
@@ -1218,6 +1221,11 @@ async function saveDoc() {
   return true;
 }
 
+function saveDoc() {
+  saveChain = saveChain.catch(() => false).then(() => _saveDocOnce());
+  return saveChain;
+}
+
 /* ------------------------------------------------------------------ 操作 */
 
 async function renderCurrent(opts = {}) {
@@ -1229,6 +1237,7 @@ async function renderCurrent(opts = {}) {
     S.outExists = true;
     S.outVersion = r.version;
     S.doc.rendered = !!r.rendered;
+    if (r && typeof r.updated_at === "number") S.doc.updated_at = r.updated_at;
     applySizes(r);
     applyAreas(r);
     S.mode = "out";
@@ -1261,6 +1270,7 @@ async function quickRender() {
     S.outExists = true;
     S.outVersion = r.version;
     S.doc.rendered = !!r.rendered;
+    if (r && typeof r.updated_at === "number") S.doc.updated_at = r.updated_at;
     applySizes(r);
     applyAreas(r);
     S.mode = "out";
@@ -1283,9 +1293,9 @@ async function redetect() {
   const hasZh = !!(S.doc && S.doc.boxes.some((b) => (b.tgt_text || "").trim()));
   if (S.dirty || hasZh) {
     const ok = await uiConfirm({
-      title: "重新识别本页",
-      message: "重新识别会重建本页全部文本框，并清空现有的原文与译文，成图也会重置为原图。此操作不可撤销。",
-      confirmText: "继续识别",
+      title: "重新检测本页",
+      message: "重新检测会重建本页全部文本框，并清空现有的原文与译文，成图也会重置为原图。此操作不可撤销。",
+      confirmText: "继续检测",
       danger: true,
     });
     if (!ok) return;
@@ -1298,7 +1308,7 @@ async function redetect() {
     // 不重渲染的话，用户切到「成图」看到的还是旧的，导出也是旧的。
     await renderCurrent({ silent: true });
     setJobPill("本页识别完成", "done");
-    toast("本页重新识别完成，成图已重置为原图", "done");
+    toast("本页重新检测完成，成图已重置为原图", "done");
   } catch (e) {
     setJobPill("识别失败", "error");
     toast(String(e.message), "error");
@@ -1318,7 +1328,10 @@ async function reocrPage() {
   setJobPill("正在重识别文字…", "running", 40);
   try {
     // 先把编辑器里未保存的改动手动存掉，否则服务端读盘会用旧数据
-    await saveDoc();
+    if (!(await saveDoc())) {
+      setJobPill("保存失败", "error");
+      return;
+    }
     const d = await api("/api/page/ocr-all", { dir: S.dir, name });
     applyPagePayload(d);
     await renderCurrent({ silent: true });
@@ -1334,7 +1347,7 @@ async function translateCurrent() {
   if (!S.cur) return;
   const name = S.cur;
   try {
-    await saveDoc();
+    if (!(await saveDoc())) return;
     await api("/api/run", { dir: S.dir, pages: [name], mode: "translate" });
     waitJob(async () => {
       await loadPage(name);
@@ -1350,6 +1363,7 @@ async function runBatch(mode) {
     toast("请先打开一个漫画图片目录", "error");
     return;
   }
+  if (!(await commitBeforeLeave())) return;
   let force = $("forceRescan").checked;
   const redo = mode === "full" || mode === "ocr";
   // 「重跑文字识别」本身就不重建气泡框（只按现有框重跑 OCR），所以不再弹
@@ -1394,7 +1408,7 @@ async function applyDirectionAll(dir) {
     toast("本页已经是这个排版方向了");
     return;
   }
-  await saveDoc();
+  if (!(await saveDoc())) return;
   const hasText = S.doc.boxes.some((x) => x.enabled && (x.tgt_text || "").trim());
   if (hasText) {
     await quickRender();
@@ -1888,8 +1902,8 @@ async function deleteSelectedBoxes() {
   const ok = await uiConfirm({
     title: ids.length > 1 ? `删除 ${ids.length} 个文本框` : "删除文本框",
     message: ids.length > 1
-      ? `确定删除这 ${ids.length} 个文本框吗（#${ids.join(" #")}）？删除后可通过「重新识别」恢复。`
-      : `确定删除 #${ids[0]} 文本框吗？删除后可通过「重新识别」恢复。`,
+      ? `确定删除这 ${ids.length} 个文本框吗（#${ids.join(" #")}）？删除后可通过「重新检测」恢复。`
+      : `确定删除 #${ids[0]} 文本框吗？删除后可通过「重新检测」恢复。`,
     confirmText: "确认删除",
     danger: true,
   });
@@ -1914,7 +1928,7 @@ async function setSelectedEnabled(on) {
   const anchor = S.doc.boxes.find((b) => b.id === S.sel);
   if (anchor && $("fEnabled")) $("fEnabled").checked = !!anchor.enabled;
   drawOverlay();
-  await saveDoc();
+  if (!(await saveDoc())) return;
   renderOverview();
   scheduleAutoRender(300);
   toast(`已${on ? "启用" : "跳过"} ${picked.length} 个文本框`, "done");
@@ -2285,7 +2299,7 @@ async function saveSettings() {
     const c = S.cfg || (await api("/api/config"));
     delete c.api.api_key_masked;
     c.api.base_url = $("cBaseUrl").value.trim();
-    if ($("cApiKey").value.trim()) c.api.api_key = $("cApiKey").value.trim();
+    c.api.api_key = $("cApiKey").value.trim();
     c.api.model = $("cModel").value.trim();
     c.api.temperature = parseFloat($("cTemp").value || "0.35");
     c.api.chunk_size = parseInt($("cChunk").value || "30", 10);
@@ -2726,7 +2740,7 @@ function bind() {
     if (b.style) delete b.style.area;
     delete S.areas[String(id)];
     try {
-      await saveDoc();
+      if (!(await saveDoc())) return;
       const q = `/api/page?dir=${encodeURIComponent(S.dir)}&name=${encodeURIComponent(S.cur)}&prepare=0`;
       const d = await api(q);
       S.doc = d.doc;
@@ -2763,7 +2777,6 @@ function bind() {
 
   $("fBgAuto").addEventListener("change", () => {
     $("fBg").disabled = $("fBgAuto").checked;
-    applyEditor();
   });
 
   $("btnCopySrc").onclick = async () => {
@@ -2819,10 +2832,11 @@ function bind() {
     btn.disabled = true;
     btn.textContent = "翻译中…";
     try {
-      await saveDoc();   // 后端读的是磁盘，先把刚手改的原文落盘
+      if (!(await saveDoc())) return;   // 后端读的是磁盘，先把刚手改的原文落盘
       const r = await api("/api/page/translate", { dir: S.dir, name: page, box_id: id });
       // 期间切了页或切了框：后端已经存好了，但别把译文写进别人身上
       if (S.sel !== id || S.cur !== page) return;
+      if (r && typeof r.updated_at === "number") S.doc.updated_at = r.updated_at;
       $("fTgt").value = r.zh || "";
       applyEditor(true);
       await quickRender();
@@ -2875,7 +2889,7 @@ function bind() {
     const t = e.target;
     const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" ||
       t.tagName === "SELECT" || t.isContentEditable);
-    const anyModalOpen = !["browseModal", "settingsModal", "logModal", "shortcutsModal", "confirmModal"]
+    const anyModalOpen = !["browseModal", "settingsModal", "logModal", "shortcutsModal", "confirmModal", "glossaryModal"]
       .every((id) => $(id).hidden);
 
     // 钢笔的 Backspace / Enter / Esc 先交给补框逻辑；Esc 在还没落点时返回 false，继续走下面的退出
@@ -2942,6 +2956,7 @@ function bind() {
       } else {
         $("fEnabled").checked = !$("fEnabled").checked;
         applyEditor();
+        saveDoc();
       }
     } else if (k === "d") {
       // D = 删除选中框（框选后一次删掉一整批）

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any
 
 import httpx
@@ -46,6 +47,13 @@ def filter_glossary(glossary: list[dict], text: str) -> list[dict]:
         return []
     low = text.lower()
     return [g for g in glossary if g.get("src") and (g["src"] in text or g["src"].lower() in low)]
+
+
+def _parse_id(v: Any) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return -1
 
 
 class TranslateError(RuntimeError):
@@ -104,18 +112,23 @@ class Translator:
         }
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         last: Exception | None = None
-        for attempt in range(3):
-            try:
-                with httpx.Client(timeout=self.timeout) as client:
+        with httpx.Client(timeout=self.timeout) as client:
+            for attempt in range(3):
+                try:
                     r = client.post(url, json=payload, headers=headers)
-                if r.status_code >= 400:
-                    raise TranslateError(f"API {r.status_code}: {r.text[:300]}")
-                data = r.json()
-                return data["choices"][0]["message"]["content"]
-            except Exception as e:
-                last = e
-                if "401" in str(e) or "403" in str(e):
+                    if r.status_code in (401, 403):
+                        raise TranslateError(f"API {r.status_code}: {r.text[:300]}")
+                    if r.status_code >= 400:
+                        raise RuntimeError(f"API {r.status_code}: {r.text[:300]}")
+                    data = r.json()
+                    return data["choices"][0]["message"]["content"]
+                except TranslateError as e:
+                    last = e
                     break
+                except Exception as e:
+                    last = e
+                    if attempt < 2:
+                        time.sleep(min(4.0, 1.0 * (attempt + 1)))
         raise TranslateError(f"翻译请求失败：{last}")
 
     # ------------------------------------------------------------ 术语表
@@ -216,7 +229,7 @@ class Translator:
                 for row in got:
                     if not isinstance(row, dict):
                         continue
-                    bid = int(row.get("id", -1))
+                    bid = _parse_id(row.get("id", -1))
                     zh = (row.get("zh") or row.get("text") or "").strip()
                     if bid in want and zh:
                         result[bid] = zh
@@ -239,8 +252,10 @@ class Translator:
                         data = _extract_json(raw)
                         got = data.get("items") if isinstance(data, dict) else data
                         for row in got or []:
+                            if not isinstance(row, dict):
+                                continue
                             zh = (row.get("zh") or "").strip()
-                            rid = int(row.get("id", -1))
+                            rid = _parse_id(row.get("id", -1))
                             if rid in want and zh:
                                 result[rid] = zh
                     except Exception:

@@ -607,10 +607,26 @@ def draw_text(img: Image.Image, box: TextBox, style: Style, cfg: dict) -> dict:
 # ---------------------------------------------------------------- 擦除
 
 def erase(img_rgb: np.ndarray, box: TextBox, cfg: dict) -> None:
-    """就地抹掉框内的原文。"""
+    """就地抹掉框内的原文（只在轮廓外接矩形加少量边距的局部区域上操作）。"""
+    if not box.polygon:
+        return
     h, w = img_rgb.shape[:2]
-    mask = np.zeros((h, w), np.uint8)
-    cv2.fillPoly(mask, [np.array(box.polygon, dtype=np.int32)], 255)
+    pts = np.array(box.polygon, dtype=np.int32)
+    bx, by, bw, bh = cv2.boundingRect(pts)
+    if bw <= 0 or bh <= 0:
+        return
+    pad = 12
+    x0 = max(0, bx - pad)
+    y0 = max(0, by - pad)
+    x1 = min(w, bx + bw + pad)
+    y1 = min(h, by + bh + pad)
+    if x1 <= x0 or y1 <= y0:
+        return
+
+    roi = img_rgb[y0:y1, x0:x1]
+    rh, rw = roi.shape[:2]
+    mask = np.zeros((rh, rw), np.uint8)
+    cv2.fillPoly(mask, [pts - np.array([x0, y0], dtype=np.int32)], 255)
     # 收一点边，别蹭坏气泡轮廓
     mask = cv2.erode(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
     if mask.sum() == 0:
@@ -618,7 +634,7 @@ def erase(img_rgb: np.ndarray, box: TextBox, cfg: dict) -> None:
 
     mode = cfg["render"].get("bg_mode", "auto")
     sel = mask > 0
-    pix = img_rgb[sel].astype(np.float32)
+    pix = roi[sel].astype(np.float32)
     luma = (pix @ np.array([0.299, 0.587, 0.114])).astype(np.float32)
 
     if mode == "white":
@@ -635,20 +651,20 @@ def erase(img_rgb: np.ndarray, box: TextBox, cfg: dict) -> None:
 
     if mode == "inpaint" or (mode == "auto" and not uniform and not box.bg):
         # 有纹理 → 只补笔画
-        gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+        gray = cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY)
         stroke = ((gray < 150) & sel).astype(np.uint8) * 255
         stroke = cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
         stroke = cv2.bitwise_and(stroke, mask)
         if stroke.sum() == 0:
             return
-        out = cv2.inpaint(img_rgb, stroke, 4, cv2.INPAINT_TELEA)
-        img_rgb[:, :] = out
+        out = cv2.inpaint(roi, stroke, 4, cv2.INPAINT_TELEA)
+        roi[:, :] = out
         return
 
     # 平涂 + 羽化
     alpha = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (0, 0), 1.2)
     a = alpha[..., None]
-    img_rgb[:, :] = (img_rgb.astype(np.float32) * (1 - a) + bg[None, None, :] * a).astype(np.uint8)
+    roi[:, :] = (roi.astype(np.float32) * (1 - a) + bg[None, None, :] * a).astype(np.uint8)
 
 
 def render_page(img_rgb: np.ndarray, boxes: list[TextBox], cfg: dict) -> tuple[np.ndarray, dict[int, dict]]:
