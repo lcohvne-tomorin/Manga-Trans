@@ -944,6 +944,46 @@ class DetectSampleTest(unittest.TestCase):
             self.assertGreaterEqual(len(b["polygon"]), 3)
 
 
+class DetectOpenTailTest(unittest.TestCase):
+    """气泡尾巴开口时，靠文字团反推气泡框（_bands_count / _expand_to_outline）。"""
+
+    def test_bands_count_vertical_columns(self):
+        from manga_trans import detect
+        m = np.zeros((80, 60), np.uint8)
+        m[:, 5:15] = 1     # 第 1 列
+        m[:, 30:42] = 1    # 第 2 列
+        cols, rows = detect._bands_count(m)
+        self.assertEqual(cols, 2)
+        self.assertEqual(rows, 1)
+
+    def test_bands_count_horizontal_rows(self):
+        from manga_trans import detect
+        m = np.zeros((60, 80), np.uint8)
+        m[5:15, :] = 1
+        m[35:45, :] = 1
+        cols, rows = detect._bands_count(m)
+        self.assertEqual(rows, 2)
+        self.assertEqual(cols, 1)
+
+    def test_expand_to_outline_stops_at_dark_border(self):
+        from manga_trans import detect
+        gray = np.full((200, 160), 255, np.uint8)
+        # 画一个深色矩形"气泡描边"，文字框在内部
+        gray[30:170, 30:130] = 0
+        gray[36:164, 36:124] = 255
+        x, y, w, h = detect._expand_to_outline(gray, 50, 70, 60, 60, 200, 160)
+        self.assertLessEqual(x, 44, "左边应扩到描边附近")
+        self.assertGreaterEqual(x + w, 116, "右边应扩到描边附近")
+        self.assertLessEqual(y, 44)
+        self.assertGreaterEqual(y + h, 156)
+
+    def test_expand_keeps_box_when_no_outline(self):
+        from manga_trans import detect
+        gray = np.full((200, 160), 255, np.uint8)   # 全白：没有描边
+        out = detect._expand_to_outline(gray, 60, 80, 30, 40, 200, 160)
+        self.assertEqual(out, (60, 80, 30, 40))
+
+
 class DetectPanelStaticTest(unittest.TestCase):
     """面板 HTML 的静态一致性：8 个检测参数都得有滑块，且量程和数字框对齐。
 

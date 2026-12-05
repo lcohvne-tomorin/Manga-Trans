@@ -1627,6 +1627,14 @@ function setupAddBox() {
 
   async function submit(payload) {
     try {
+      // 补框接口是「从磁盘读页面 → 追加一个框 → 写回」的，返回的是磁盘那份 doc。
+      // 如果刚点过「启用/跳过」但自动保存还没跑（700ms 防抖），磁盘上仍是旧状态，
+      // 服务端返回的 doc 会把刚才的开关整个盖回去——表现就是「补完框，之前的开关全白点了」。
+      // 所以先把当前改动落盘，再补框。
+      if (!(await saveDoc())) {
+        toast("当前改动没保存成功，先别补框（详情见上一条提示）", "error");
+        return;
+      }
       const r = await api("/api/page/addbox", Object.assign({ dir: S.dir, name: S.cur }, payload));
       S.doc = r.doc;
       if (r.areas) S.areas = r.areas;
@@ -1901,6 +1909,10 @@ async function setSelectedEnabled(on) {
   const picked = selectedBoxes();
   if (!picked.length) return;
   picked.forEach((b) => { b.enabled = on; });
+  // 检查器里那个开关是「锚点框」的镜像：批量改完不同步它，
+  // saveDoc() 里的 applyEditor() 会拿旧值把锚点框改回去（看起来「批量开关只生效了别的框」）。
+  const anchor = S.doc.boxes.find((b) => b.id === S.sel);
+  if (anchor && $("fEnabled")) $("fEnabled").checked = !!anchor.enabled;
   drawOverlay();
   await saveDoc();
   renderOverview();
@@ -2745,6 +2757,10 @@ function bind() {
     });
   });
 
+  // 「处理 / 跳过」开关立刻落盘。自动渲染关掉时 applyEditor 不会触发保存，
+  // 之后补框 / 重新渲染拿到的是磁盘上的旧状态，会把这次开关盖回去。
+  $("fEnabled").addEventListener("change", () => { saveDoc(); });
+
   $("fBgAuto").addEventListener("change", () => {
     $("fBg").disabled = $("fBgAuto").checked;
     applyEditor();
@@ -2914,8 +2930,15 @@ function bind() {
     } else if (k === "e") {
       if (!S.doc || S.sel == null) return;
       e.preventDefault();
-      $("fEnabled").checked = !$("fEnabled").checked;
-      applyEditor();
+      if (S.selSet.size > 1) {
+        // 框选了多个：E 应该是「整批切换」，而不是只翻锚点框
+        const picked = selectedBoxes();
+        const allOn = picked.every((b) => b.enabled);
+        setSelectedEnabled(!allOn);
+      } else {
+        $("fEnabled").checked = !$("fEnabled").checked;
+        applyEditor();
+      }
     } else if (k === "d") {
       // D = 删除选中框（框选后一次删掉一整批）
       if (!S.doc) return;

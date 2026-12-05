@@ -26,6 +26,10 @@ STROKE_DARK = 128
 # 所以按页面面积缩放这个阈值，基准就是上面那套参考尺寸。
 REF_PAGE_AREA = 900.0 * 1300.0
 
+# 「一个字符的墨迹」在参考页上约 15 像素起步；这个下限同样要按面积缩放，
+# 否则高分页上 15~40 像素的**网点小点**会被当成字符块（见 charlike 处的注释）。
+CHAR_MIN_PX = 15.0
+
 
 def stroke_area_scale(h: int, w: int) -> float:
     """页面相对参考尺寸的「面积」倍数（阈值是面积单位，所以直接按面积比缩放）。"""
@@ -247,6 +251,10 @@ def detect_page(img_rgb: np.ndarray, cfg: dict, trace: list | None = None) -> li
         line_thr = 900.0 * scale
         sizes = [int(ss[k][4]) for k in range(1, nn) if ss[k][4] >= 8]
         charlike = sum(1 for s in sizes if 15 <= s <= line_thr)
+        # 另一份「真的像字符」的计数：下限也按面积缩放。高分页上 15~40 像素的网点小点
+        # 会被上面那行算成字符块，白区靠一堆小点就能凑够数；这份计数只给
+        # 「线网豁免」用（见下面的 main_network），不动保守的 charlike 判据。
+        char_big = sum(1 for s in sizes if max(15.0, CHAR_MIN_PX * scale) <= s <= line_thr)
         total_ink = sum(sizes) or 1
         line_ink = sum(s for s in sizes if s > line_thr) / total_ink
         if line_ink > max_line_ink:
@@ -266,10 +274,15 @@ def detect_page(img_rgb: np.ndarray, cfg: dict, trace: list | None = None) -> li
 
         # 包住这块白区的线，如果属于横跨大半页的主线网，那就是画的一部分。
         # 但气泡贴到画格边框时，它的描边会和主线网连成同一个连通块（实测主导组件
-        # bbox 跨 90% 页面宽），真气泡会被误杀。圆度够高说明它是独立闭合的圆润区域，
-        # 这时候不再用「线网」这一票否决。
-        if circ < 0.72 and _enclosed_by_main_network(sel, x, y, dark, lab_dark, st_dark, w, h, cfg):
-            _drop(x, y, bw, bh, "main_network")
+        # bbox 跨 90% 页面宽），真气泡会被误杀。两条豁免：
+        #   1) 圆度够高 → 独立闭合的圆润区域；
+        #   2) **区域内有一堆字符级笔画（charlike 多）** → 它是装文字的容器。
+        #      竖向长条气泡圆度只有 0.67~0.71，单靠圆度救不回来（实测这类页面上
+        #      4 个真气泡全被这条误杀，用户看到「有的能识别有的不能」）。
+        #      画面上的白区（大腿高光、衣褶缝隙）虽然形状也像，但里面不会有 6 个以上的字符块。
+        if char_big < 6 and circ < 0.72 and _enclosed_by_main_network(
+                sel, x, y, dark, lab_dark, st_dark, w, h, cfg):
+            _drop(x, y, bw, bh, "main_network", char_big=char_big)
             continue
 
         kind = _classify(area, bw, bh, tw, th)
@@ -279,6 +292,9 @@ def detect_page(img_rgb: np.ndarray, cfg: dict, trace: list | None = None) -> li
             "text_rect": [tx0, ty0, tw, th],
             "kind": kind,
             "vertical_hint": th > tw * 1.5,
+            # 墨迹稀薄、又没有字符大小的笔画块：形状像气泡，但里面几乎没有字。
+            # 调用方据此默认不处理（空框喂给 OCR 会编出一句假台词）。
+            "weak_text": text_ratio < 0.012 and char_big < 2,
         })
 
     # 5) 去重（小框被大框包含的情况）
@@ -305,6 +321,84 @@ def _classify(area: int, bw: int, bh: int, tw: int, th: int) -> str:
     if fill > 0.82 and 0.35 < bw / float(bh) < 6.0:
         return "narration"
     return "bubble"
+
+
+def _bands_count(mask: np.ndarray) -> tuple[int, int]:
+    """数「有墨」的连续带：返回 (列带数, 行带数)。
+
+    竖排台词在水平方向上是好几条分开的列；横排是好几行。
+    单个拟声词往往只有 1 列 1 行——这是把对白文字跟拟声词分开的关键。
+    """
+    if mask.size == 0:
+        return 0, 0
+
+    def count(on: np.ndarray) -> int:
+        edges = np.diff(np.concatenate(([0], on.astype(np.uint8), [0])))
+        return int(np.count_nonzero(edges == 1))
+
+    return count(mask.sum(axis=0) > 0), count(mask.sum(axis=1) > 0)
+
+
+def _expand_to_outline(gray: np.ndarray, x: int, y: int, bw: int, bh: int,
+                       h: int, w: int) -> tuple[int, int, int, int]:
+    """把紧贴文字的框向四周扩到最近的深色描边（气泡内壁）。
+
+    气泡被画破（尾巴开口）时，封闭白区法找不到它，只能靠文字团反推。
+    每条边扫 7 条射线取**中位距离**，避免某一条射线正好撞上文字笔画/衣褶而跑偏；
+    四个方向里少于 3 个有结果就保持原框（说明文字直接画在画面上，没有气泡轮廓）。
+    """
+    samples = 7
+    dark_thr = STROKE_DARK
+
+    def scan(side: str, cap: int) -> int | None:
+        dists: list[int] = []
+        for i in range(samples):
+            if side in ("left", "right"):
+                yy = min(h - 1, max(0, y + int((i + 0.5) * bh / samples)))
+            else:
+                xx = min(w - 1, max(0, x + int((i + 0.5) * bw / samples)))
+            for k in range(1, cap + 1):
+                if side == "left":
+                    if x - k < 0:
+                        break
+                    px = gray[yy, x - k]
+                elif side == "right":
+                    if x + bw + k >= w:
+                        break
+                    px = gray[yy, x + bw + k]
+                elif side == "top":
+                    if y - k < 0:
+                        break
+                    px = gray[y - k, xx]
+                else:
+                    if y + bh + k >= h:
+                        break
+                    px = gray[y + bh + k, xx]
+                if px < dark_thr:
+                    dists.append(k)
+                    break
+        if len(dists) < samples // 2 + 1:
+            return None
+        return int(np.median(dists))
+
+    caps = {
+        "left": max(24, int(bw * 0.9)),
+        "right": max(24, int(bw * 0.9)),
+        "top": max(24, int(bh * 0.9)),
+        "bottom": max(24, int(bh * 0.9)),
+    }
+    d = {side: scan(side, caps[side]) for side in caps}
+    if sum(v is not None for v in d.values()) < 3:
+        return x, y, bw, bh
+
+    pad = 6   # 留一点间隙，别把描边本身包进框里
+    left = max(0, x - (d["left"] or 0) + pad)
+    right = min(w, x + bw + (d["right"] or 0) - pad)
+    top = max(0, y - (d["top"] or 0) + pad)
+    bottom = min(h, y + bh + (d["bottom"] or 0) - pad)
+    if right - left < bw or bottom - top < bh:
+        return x, y, bw, bh
+    return left, top, right - left, bottom - top
 
 
 def _detect_free_text(img_rgb: np.ndarray, dark: np.ndarray, existing: list[dict], cfg: dict) -> list[dict]:
@@ -367,6 +461,44 @@ def _detect_free_text(img_rgb: np.ndarray, dark: np.ndarray, existing: list[dict
         poly = [[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]]
         if _covered(poly, existing):
             continue
+
+        # 对白文字团 → 当成真文本框（而不是「建议框」）。
+        #
+        # 为什么需要这一步：气泡的尾巴常常是**开口**的（画到人物脸上就收笔），
+        # 白色内部于是和页面背景连通 → 泛洪会把它判成「外部白」，整块气泡消失，
+        # 只剩这团文字。用户在界面上看到的就是「有的气泡能识别、有的不能」。
+        # 这类文字有很明显的特征：多列/多行、一堆大小相近的字符块，跟拟声词
+        # （一两笔、巨大、往往是单行）区别很大。
+        blk = strokes[y:y + bh, x:x + bw]
+        char_lo = max(15.0, CHAR_MIN_PX * area_scale)
+        char_hi = 900.0 * area_scale
+        n3, _, ss3, _ = cv2.connectedComponentsWithStats(blk, 8)
+        chars = [int(ss3[k2][4]) for k2 in range(1, n3)
+                 if char_lo <= ss3[k2][4] <= char_hi]
+        med = float(np.median(chars)) if chars else 0.0
+        big = max(chars) if chars else 0
+        cols, rows = _bands_count(blk)
+        dialogue = (
+            len(chars) >= 12
+            and med > 0
+            and big / med <= 6.0          # 拟声词是一两笔特别大的字，比值会爆
+            and (cols >= 2 or rows >= 2)  # 多列/多行才是成段的台词
+        )
+
+        if dialogue:
+            ex, ey, ew, eh = _expand_to_outline(gray, x, y, bw, bh, h, w)
+            poly = [[ex, ey], [ex + ew, ey], [ex + ew, ey + eh], [ex, ey + eh]]
+            if _covered(poly, existing):
+                continue
+            out.append({
+                "polygon": poly,
+                "rect": [int(ex), int(ey), int(ew), int(eh)],
+                "text_rect": [int(x), int(y), int(bw), int(bh)],
+                "kind": "bubble",
+                "vertical_hint": eh > ew * 1.3,
+            })
+            continue
+
         out.append({
             "polygon": poly,
             "rect": [int(x), int(y), int(bw), int(bh)],

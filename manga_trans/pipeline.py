@@ -31,17 +31,22 @@ def detect_boxes(img_rgb: np.ndarray, cfg: dict) -> list[TextBox]:
     raw = det.detect_page(img_rgb, cfg.get("detect", cfg))
     boxes: list[TextBox] = []
     for i, r in enumerate(raw, start=1):
+        # 画面上的白区偶尔会凑够形状判据混进来（大腿高光、衣褶缝隙）。这种空框
+        # 会被 OCR 编出一句假台词，再当成译文画到画面上。检测端已经标了「稀薄墨迹」，
+        # 这里保持可见但默认不处理，用户想翻可以手动启用。
+        weak = bool(r.get("weak_text"))
         b = TextBox(
             id=i,
             polygon=r["polygon"],
             kind=r["kind"],
-            enabled=r["kind"] != "free",   # 自由文字只作建议，默认不处理
+            enabled=r["kind"] != "free" and not weak,
             style=Style(
                 direction="v" if r.get("vertical_hint") and cfg["render"].get("direction") == "v" else "h",
                 line_spacing=float(cfg["render"].get("line_spacing", 1.12)),
                 inset=float(cfg["render"].get("inset", 0.10)),
             ),
-            note="" if r["kind"] != "free" else "画面上的孤立文字，建议框，默认不处理",
+            note=("画面上的孤立文字，建议框，默认不处理" if r["kind"] == "free"
+                  else "墨迹极少，疑似画面白区，默认不处理" if weak else ""),
         )
         boxes.append(b)
     return boxes
