@@ -409,3 +409,239 @@ def crop_text_region(img_rgb: np.ndarray, polygon: list[list[int]], pad: int = 6
     if x1 - x0 < 4 or y1 - y0 < 4:
         x0, y0, x1, y1 = 0, 0, w, h
     return Image.fromarray(img_rgb[y0:y1, x0:x1])
+
+
+# ---------------------------------------------------------------- 切行 / 切块
+#
+# manga-ocr 的预处理把任何输入压成 224×224（见 preprocessor_config 的 size: 224）。
+# 所以一块「3607×757 的整段 11 行文字」送进去，横向压 16 倍，每个字只剩 1~2 像素，
+# 模型只能凭空编（实测输出「青春町田2012年12月の大阪駅編訳…」这种与原文无关的句子）。
+#
+# 训练数据（manga109）都是**紧贴文字的短文本框**，长宽比 1:1 ~ 1:8。所以正确做法是
+# 先把一块文字按书写方向切成行，长的行再切成「宽高比不超过 CHUNK_MAX_RATIO 的小块」，
+# 这样每次送进模型的都是一小段文字，压扁比例可接受。
+
+CHUNK_MAX_RATIO = 6.0      # 横排单块 长边/短边 上限（约 6 个字）
+CHUNK_MAX_RATIO_V = 12.0   # 竖排放宽：一列 6~12 字本来就是模型见过的正常形状
+INK_THRESHOLD = 160        # 判定「有墨」的灰度阈值
+
+
+def _ink_mask(img: Image.Image) -> np.ndarray:
+    return np.asarray(img.convert("L")) < INK_THRESHOLD
+
+
+def _bands(mask: np.ndarray, along: int, gate: float = 0.005, min_size: int = 6) -> list[tuple[int, int]]:
+    """沿 `along` 方向切出墨迹带。
+
+    along=0 按 y 切（返回行区间，用于横排文字）；
+    along=1 按 x 切（返回列区间，用于竖排文字）。
+    只沿书写方向切，所以跨字符的窄缝不会误切。
+    """
+    prof = mask.sum(axis=1 - along) / max(1, mask.shape[1 - along])
+    out: list[tuple[int, int]] = []
+    start = None
+    for i in range(len(prof)):
+        if prof[i] > gate:
+            if start is None:
+                start = i
+        elif start is not None:
+            out.append((start, i))
+            start = None
+    if start is not None:
+        out.append((start, len(prof)))
+
+    merged: list[tuple[int, int]] = []
+    for a, b in out:
+        if merged and a - merged[-1][1] < 3:
+            merged[-1] = (merged[-1][0], b)
+        else:
+            merged.append((a, b))
+    return [s for s in merged if s[1] - s[0] >= min_size]
+
+
+def _gaps(prof: np.ndarray, gate: float) -> list[tuple[int, int]]:
+    """一维投影里所有「空」区间。"""
+    out, start = [], None
+    for i, v in enumerate(prof <= gate):
+        if v and start is None:
+            start = i
+        elif not v and start is not None:
+            out.append((start, i))
+            start = None
+    if start is not None:
+        out.append((start, len(prof)))
+    return out
+
+
+def _text_axis(mask: np.ndarray, w: int, h: int) -> int:
+    """判断书写方向：1 = 横排（按行切），0 = 竖排（按列切）。
+
+    书写方向上「带」的条数是行数/列数，另一个方向上则是字数，所以取更少的那个。
+    单行/单列时两者可能相等，用长宽比兜底。
+    """
+    rows = len(_bands(mask, 0))
+    cols = len(_bands(mask, 1))
+    if rows == cols:
+        return 1 if w >= h else 0
+    return 1 if rows < cols else 0
+
+
+def _tight(img: Image.Image, pad: int = 2) -> Image.Image:
+    """把图收紧到墨迹外接框。
+
+    一行文字裁下来的带是「整块宽度」，短行的尾巴是一大片空白；空白块送进模型
+    会被编成「そういえば、」这类与原文无关的填充句（实测短行末尾连出 4 块空白，
+    每块都复读一句）。所以每行都要各自收紧。
+    """
+    m = _ink_mask(img)
+    ys, xs = np.where(m)
+    if len(xs) == 0:
+        return img
+    x0, x1 = max(0, int(xs.min()) - pad), min(img.width, int(xs.max()) + 1 + pad)
+    y0, y1 = max(0, int(ys.min()) - pad), min(img.height, int(ys.max()) + 1 + pad)
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return img
+    return img.crop((x0, y0, x1, y1))
+
+
+def _split_long(img: Image.Image, horizontal: bool,
+                max_ratio: float | None = None) -> list[Image.Image]:
+    """把一行沿阅读方向切成若干块，切点尽量落在字与字的缝隙里。"""
+    img = _tight(img)
+    if max_ratio is None:
+        max_ratio = CHUNK_MAX_RATIO if horizontal else CHUNK_MAX_RATIO_V
+    m = _ink_mask(img)
+    if horizontal:
+        prof, short = m.sum(axis=0), img.height
+    else:
+        prof, short = m.sum(axis=1), img.width
+    long_side = len(prof)
+    limit = max(int(short * max_ratio), 16)
+    if long_side <= limit:
+        return [img]
+
+    gaps = _gaps(prof, 0)
+    cuts = [0]
+    while long_side - cuts[-1] > limit:
+        target = cuts[-1] + limit
+        # 只接受「完整落在这一段里、且离起点足够远」的缝隙，否则硬切
+        cand = [g[1] for g in gaps if cuts[-1] + short * 0.6 < g[1] <= target]
+        cuts.append(cand[-1] if cand else target)
+    cuts.append(long_side)
+    out = []
+    for i in range(len(cuts) - 1):
+        a, b = cuts[i], cuts[i + 1]
+        if b - a < 8:
+            continue
+        out.append(img.crop((a, 0, b, img.height)) if horizontal else img.crop((0, a, img.width, b)))
+    return out or [img]
+
+
+def _drop_slivers(bands: list[tuple[int, int]], ratio: float = 0.35) -> list[tuple[int, int]]:
+    """丢掉明显比别的带窄很多的带——多半是气泡边框、相邻图文的一小截。
+
+    不丢的话，一条 11px 宽的边框条会被当成一「列」再切成十几块。
+    """
+    if len(bands) < 2:
+        return bands
+    thick = sorted(b - a for a, b in bands)
+    med = thick[len(thick) // 2]
+    keep = [x for x in bands if (x[1] - x[0]) >= med * ratio]
+    return keep or bands
+
+
+def split_text_block(crop: Image.Image) -> list[list[Image.Image]]:
+    """把一块文字裁图拆成「一次前向能看清」的最小单位（按阅读顺序分行返回）。
+
+    返回 [[行1的第1块, 行1的第2块...], [行2...]]：外层按行分组，
+    这样调用方可以整行拼接后再截复读尾巴（复读往往横跨好几个块）。
+    """
+    w, h = crop.size
+    if w < 8 or h < 8:
+        return [[crop]]
+    m = _ink_mask(crop)
+    if not m.any():
+        return [[crop]]
+
+    horizontal = _text_axis(m, w, h) == 1
+    if not horizontal:
+        # 竖排（漫画气泡的常态）不切：模型就是按「一列/几列竖排气泡」训练的，
+        # 整块压成 224 也认得出；反倒在列边界上切会切掉半截字，实测更差。
+        return [[_tight(crop)]]
+
+    bands = _drop_slivers(_bands(m, 0))
+    if len(bands) < 2:
+        return [_split_long(crop, True)]
+
+    # 行高要均匀才算切对了。行距近的手写体常把两行黏成一条（实测出现过
+    # 71 / 68 / 247 三条），按它切会把一行劈成两半、再拼回乱码——宁可不切。
+    thick = [b - a for a, b in bands]
+    if max(thick) > min(thick) * 1.6:
+        return [[_tight(crop)]]
+
+    lines = [crop.crop((0, a, w, b)) for a, b in bands]
+    out: list[list[Image.Image]] = []
+    for line in lines:
+        chunks = _split_long(line, True)
+        if chunks:
+            out.append(chunks)
+    return out or [[crop]]
+
+
+def _cut_degeneration(text: str) -> str:
+    """截掉模型退化的复读尾巴。
+
+    窄块属于训练分布之外，模型常常不肯输出 EOS，于是一路复读到 max_length，
+    例如「…となります。そういえば、そういえば、そういえば、…」。
+    这里找最早出现的「同一段 >=3 字连续重复 3 次」并从此截断。
+    """
+    n = len(text)
+    for unit in range(3, 13):
+        for i in range(0, max(0, n - unit * 3 + 1)):
+            seg = text[i:i + unit]
+            if text[i + unit:i + 2 * unit] == seg and text[i + 2 * unit:i + 3 * unit] == seg:
+                return text[:i]
+    return text
+
+
+def _has_text_ink(img: Image.Image, min_ratio: float = 0.008, min_px: int = 40) -> bool:
+    """这块里到底有没有「够多的墨」。
+
+    气泡内部的空白、气泡边框的一小截，送进模型它不会返回空串，而是编一句
+    通用台词（实测「そういうことで、」「そういえば、」「そして、」）。所以空白块
+    必须在识别前就丢掉，不能指望模型自己说「看不见字」。
+    """
+    m = _ink_mask(img)
+    n = int(m.sum())
+    return n >= min_px and n >= m.size * min_ratio
+
+
+def recognize_block(engine: Any, crops: list[Image.Image], batch: int = 8) -> list[str]:
+    """识别一组「整块文字」裁图（内部先切行/切块，再批量前向）。
+
+    `crops` 里的 None 表示这张裁剪失败，对应结果为空串。
+    """
+    units: list[Image.Image] = []
+    owner: list[tuple[int, int]] = []      # (框下标, 行号)
+    for i, c in enumerate(crops):
+        if c is None:
+            continue
+        for li, line in enumerate(split_text_block(c)):
+            for u in line:
+                if not _has_text_ink(u):
+                    continue
+                units.append(u)
+                owner.append((i, li))
+
+    texts = recognize_many(engine, units, batch=batch)
+    lines: dict[int, dict[int, str]] = {i: {} for i in range(len(crops))}
+    for (box_i, li), t in zip(owner, texts):
+        if t:
+            lines[box_i][li] = lines[box_i].get(li, "") + t
+
+    out: list[str] = []
+    for i in range(len(crops)):
+        # 逐行截复读尾巴，再拼行——整块拼完再截会把后半段正文一起删掉
+        joined = "".join(_cut_degeneration(lines[i].get(k, "")) for k in sorted(lines[i]))
+        out.append(_cut_degeneration(joined))
+    return out

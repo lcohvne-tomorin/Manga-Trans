@@ -108,6 +108,10 @@ def ocr_and_save(src_dir: str | Path, doc: PageDoc, img, cfg: dict) -> PageDoc:
 
     裁剪逐框做（会失败），识别**整页一次批量送进模型**：自回归解码在 batch 维上是
     并行的，实测 8 框一批比逐框快 4 倍左右，输出完全一致。
+
+    日文走 `recognize_block`：一块文字先按书写方向切成行、长行再切成小块。
+    manga-ocr 的预处理会把输入硬压成 224×224，整段文字直接送进去必糊
+    （详见 ocr.split_text_block 的注释）。
     """
     src_dir = Path(src_dir)
     engine = ocr_mod.get_engine(doc.lang)
@@ -120,7 +124,10 @@ def ocr_and_save(src_dir: str | Path, doc: PageDoc, img, cfg: dict) -> PageDoc:
         except Exception as e:
             crops.append(None)
             crop_errors[i] = str(e)
-    texts = ocr_mod.recognize_many(engine, crops, batch=8)
+    if doc.lang == "ja":
+        texts = ocr_mod.recognize_block(engine, crops)
+    else:
+        texts = ocr_mod.recognize_many(engine, crops, batch=8)
 
     for i, b in enumerate(doc.boxes):
         if i in crop_errors:

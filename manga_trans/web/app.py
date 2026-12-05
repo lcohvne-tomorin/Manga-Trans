@@ -750,8 +750,19 @@ def _run_job(req: RunReq) -> None:
                     continue
                 img = detect_imgs.pop(p.name, None)
                 if img is None:
-                    docs.append(doc)          # 复用了已有数据，不用再 OCR
-                    continue
+                    # 「仅批量识别」的语义就是「重新识别文字」，所以对已经识别过的页
+                    # 也要再跑一遍 OCR——检测框、手调过的位置、译文全部保留，
+                    # 只把原文按新算法重算。以前这里直接复用旧数据，用户调完识别逻辑
+                    # 点批量识别会发现什么都没变（正是「调了参数没效果」的来源）。
+                    if req.mode == "ocr" and doc.boxes:
+                        try:
+                            img = det.load_image(str(src / p.name))
+                        except Exception as e:
+                            _fail_page(p.name, "识别", e)
+                            continue
+                    else:
+                        docs.append(doc)
+                        continue
                 try:
                     _progress("识别", i, total, f"{p.name} 识别文字中（{i}/{total}）")
                     docs.append(pipeline.ocr_and_save(src, doc, img, cfg))

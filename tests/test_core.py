@@ -572,6 +572,96 @@ class OcrKeyLayoutTest(unittest.TestCase):
         self.assertTrue(missing, "4.x 布局下无条件重映射必然丢权重——这正是要按布局判断的原因")
 
 
+class TextBlockSplitTest(unittest.TestCase):
+    """整块文字必须先切行、长行再切块，否则压成 224×224 就成了糊图。
+
+    manga-ocr 的预处理器对任何输入都 resize 到 224×224。一块 3607×757 的
+    11 行文字整体送进去，横向压 16 倍，每字只剩 1~2 像素——模型会编出一段
+    与原文毫无关系的日语。所以这里只测几何切分，不加载模型。
+    """
+
+    @staticmethod
+    def _page(lines, line_h=40, char_w=30, gap=20, margin=8):
+        """造一张「横排多行文字」图：每行若干方块当字。"""
+        from PIL import Image, ImageDraw
+        w = margin * 2 + max(len(t) for t in lines) * char_w
+        h = margin * 2 + len(lines) * line_h + (len(lines) - 1) * gap
+        im = Image.new("L", (w, h), 255)
+        d = ImageDraw.Draw(im)
+        for i, t in enumerate(lines):
+            y = margin + i * (line_h + gap)
+            for k in range(len(t)):
+                x = margin + k * char_w
+                d.rectangle([x + 2, y + 2, x + char_w - 4, y + line_h - 2], fill=0)
+        return im.convert("RGB")
+
+    def test_horizontal_block_splits_into_lines(self):
+        from manga_trans import ocr
+        im = self._page(["あいうえおかきくけこ", "さしすせそたちつてと", "なにぬねの"])
+        groups = ocr.split_text_block(im)
+        self.assertEqual(len(groups), 3, "三行就该切成三组")
+
+    def test_vertical_block_is_not_split(self):
+        """竖排气泡不许切：模型本来就按竖排气泡训练，切列反而切坏字。"""
+        from PIL import Image, ImageDraw
+        from manga_trans import ocr
+        im = Image.new("L", (200, 400), 255)
+        d = ImageDraw.Draw(im)
+        for col in (20, 110):
+            for k in range(5):
+                d.rectangle([col, 20 + k * 70, col + 60, 20 + k * 70 + 55], fill=0)
+        groups = ocr.split_text_block(im.convert("RGB"))
+        self.assertEqual(len(groups), 1)
+
+    def test_uneven_bands_abort_split(self):
+        """行高不齐说明两行黏成一条，切了会把一行劈两半——宁可不切。"""
+        from PIL import Image, ImageDraw
+        from manga_trans import ocr
+        im = Image.new("L", (600, 300), 255)
+        d = ImageDraw.Draw(im)
+        d.rectangle([10, 10, 590, 50], fill=0)     # 一行
+        d.rectangle([10, 70, 590, 110], fill=0)    # 一行
+        d.rectangle([10, 130, 590, 290], fill=0)   # 「两行」黏成一大块
+        groups = ocr.split_text_block(im.convert("RGB"))
+        self.assertEqual(len(groups), 1)
+
+    def test_blank_unit_has_no_ink(self):
+        from PIL import Image
+        from manga_trans import ocr
+        blank = Image.new("RGB", (300, 200), "white")
+        self.assertFalse(ocr._has_text_ink(blank), "空白块必须被跳过，否则模型会编台词")
+        self.assertTrue(ocr._has_text_ink(self._page(["あいう"])))
+
+    def test_cut_degeneration(self):
+        from manga_trans import ocr
+        ramble = "現代の基準に合わせた性器修正、など加えた電子版となります。" + "そういえば、" * 6
+        self.assertEqual(ocr._cut_degeneration(ramble),
+                         "現代の基準に合わせた性器修正、など加えた電子版となります。")
+        normal = "それでは、電子版「むぎとあず」御覧ください。"
+        self.assertEqual(ocr._cut_degeneration(normal), normal)
+
+    def test_recognize_block_skips_blank_and_batches(self):
+        """空白块不送模型；每块只前向一次，结果按框拼回。"""
+        from PIL import Image
+        from manga_trans import ocr
+
+        class Fake:
+            def __init__(self):
+                self.seen = []
+
+            def recognize_batch(self, imgs):
+                self.seen.extend(imgs)
+                return [f"<{i.width}>" for i in imgs]
+
+        eng = Fake()
+        im = self._page(["あいうえおかきくけこ", "さしすせそたちつてと"])
+        out = ocr.recognize_block(eng, [im, Image.new("RGB", (200, 150), "white")])
+        self.assertEqual(out[1], "", "空白框应返回空串")
+        self.assertTrue(out[0].startswith("<"), out[0])
+        units = sum(len(line) for line in ocr.split_text_block(im))
+        self.assertEqual(len(eng.seen), units, "空白块不该送进模型")
+
+
 class SingleBoxTranslateTest(unittest.TestCase):
     """单框重翻译：只送一个条目、带上邻框上下文、只认 id=1 的返回。"""
 

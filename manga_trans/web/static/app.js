@@ -1336,12 +1336,12 @@ async function runBatch(mode) {
       const wantRedo = await uiConfirm({
         title: "有页面已经识别过了",
         message:
-          `本目录 ${all} 页里，有 ${doneCount} 页已经识别过。没勾「强制重扫」时，它们只会重跑 OCR，`
-          + `不会重新检测文字区域——所以调过检测参数也不会生效。\n\n`
-          + `要重新检测这 ${doneCount} 页吗？会清空这些页的译文与手工微调。`
-          + `\n（只想跑还没识别过的页，选右边的按钮。）`,
+          `本目录 ${all} 页里，有 ${doneCount} 页已经识别过。没勾「强制重扫」时，程序只重跑文字识别（OCR），`
+          + `不会重新检测气泡位置——所以调过检测参数也不会生效。\n\n`
+          + `要连气泡检测一起重来吗？会清空这 ${doneCount} 页的译文与手工微调。`
+          + `\n（只想重跑 OCR、保留现有检测框和译文，选右边的按钮。）`,
         confirmText: `重新检测 ${doneCount} 页`,
-        cancelText: "只跑未识别的页",
+        cancelText: "只重跑 OCR",
         danger: true,
       });
       force = wantRedo;
