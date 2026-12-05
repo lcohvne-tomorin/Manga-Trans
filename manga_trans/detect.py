@@ -19,6 +19,18 @@ import numpy as np
 
 STROKE_DARK = 128
 
+# 「笔画块 / 长线条」的分界是按 900×1300 的样例页调的。扫描版和数字版的分辨率
+# 差别很大（4441×6213 那类页面面积是这个的 23 倍），同一个字在高分辨率页上
+# 墨迹能到 1300~1900 像素——硬编码 900 会把**每个汉字都判成长线条**，
+# 于是 line_ink 爆表、整块气泡被拒，最后只剩自由文字扫出来的碎片（又碎又漏）。
+# 所以按页面面积缩放这个阈值，基准就是上面那套参考尺寸。
+REF_PAGE_AREA = 900.0 * 1300.0
+
+
+def stroke_area_scale(h: int, w: int) -> float:
+    """页面相对参考尺寸的「面积」倍数（阈值是面积单位，所以直接按面积比缩放）。"""
+    return max(1.0, (float(h) * float(w)) / REF_PAGE_AREA)
+
 
 def _region_polygon(mask: np.ndarray) -> tuple[list[list[int]], np.ndarray | None]:
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -225,10 +237,14 @@ def detect_page(img_rgb: np.ndarray, cfg: dict, trace: list | None = None) -> li
             continue
 
         # 字块 vs 长线条：真文字是一堆大小相近的小连通块；线稿是被切开的长曲线。
+        # 上限随页面分辨率缩放（见 stroke_area_scale）：高分页上单个字就有上千像素，
+        # 而线稿连通块通常还要大一个量级。
+        scale = stroke_area_scale(h, w)
+        line_thr = 900.0 * scale
         sizes = [int(ss[k][4]) for k in range(1, nn) if ss[k][4] >= 8]
-        charlike = sum(1 for s in sizes if 15 <= s <= 900)
+        charlike = sum(1 for s in sizes if 15 <= s <= line_thr)
         total_ink = sum(sizes) or 1
-        line_ink = sum(s for s in sizes if s > 900) / total_ink
+        line_ink = sum(s for s in sizes if s > line_thr) / total_ink
         if line_ink > max_line_ink:
             _drop(x, y, bw, bh, "line_ink", got=round(line_ink, 3), limit=max_line_ink)
             continue
@@ -244,8 +260,11 @@ def detect_page(img_rgb: np.ndarray, cfg: dict, trace: list | None = None) -> li
             _drop(x, y, bw, bh, "circularity", got=round(circ, 3), limit=min_circ)
             continue
 
-        # 包住这块白区的线，如果属于横跨大半页的主线网，那就是画的一部分
-        if _enclosed_by_main_network(sel, x, y, dark, lab_dark, st_dark, w, h, cfg):
+        # 包住这块白区的线，如果属于横跨大半页的主线网，那就是画的一部分。
+        # 但气泡贴到画格边框时，它的描边会和主线网连成同一个连通块（实测主导组件
+        # bbox 跨 90% 页面宽），真气泡会被误杀。圆度够高说明它是独立闭合的圆润区域，
+        # 这时候不再用「线网」这一票否决。
+        if circ < 0.72 and _enclosed_by_main_network(sel, x, y, dark, lab_dark, st_dark, w, h, cfg):
             _drop(x, y, bw, bh, "main_network")
             continue
 
@@ -288,19 +307,26 @@ def _detect_free_text(img_rgb: np.ndarray, dark: np.ndarray, existing: list[dict
     h, w = img_rgb.shape[:2]
     page_area = float(h * w)
     gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+    # 与主检测同样的分辨率问题：字块面积上限、字块外接框、黏字核都得跟着缩放，
+    # 否则高分页上一个字就被当成「过大」丢掉，或者黏字核太小、把一列字粘不成团。
+    area_scale = stroke_area_scale(h, w)
+    len_scale = math.sqrt(area_scale)
+    max_stroke_area = int(2500 * area_scale)
+    max_stroke_side = int(90 * len_scale)
 
     n, labels, stats, _ = cv2.connectedComponentsWithStats((dark > 0).astype(np.uint8), 8)
     strokes = np.zeros((h, w), np.uint8)
     for i in range(1, n):
         x, y, bw, bh, area = (int(v) for v in stats[i])
-        if area < 6 or area > 2500:
+        if area < 6 or area > max_stroke_area:
             continue
-        if bw > 90 or bh > 90:
+        if bw > max_stroke_side or bh > max_stroke_side:
             continue
         strokes[y:y + bh, x:x + bw] |= (labels[y:y + bh, x:x + bw] == i).astype(np.uint8)
 
     # 把字块黏成团
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    kk = max(15, int(15 * len_scale))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kk, kk))
     joined = cv2.dilate(strokes, k, iterations=2)
     n2, lab2, st2, _ = cv2.connectedComponentsWithStats(joined, 8)
 
