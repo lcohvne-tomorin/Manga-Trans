@@ -135,7 +135,7 @@ function closeModal(el) {
   }, MODAL_EXIT_MS);
 }
 
-function uiConfirm({ title = "确认操作", message = "", confirmText = "确认", danger = false } = {}) {
+function uiConfirm({ title = "确认操作", message = "", confirmText = "确认", cancelText = "取消", danger = false } = {}) {
   return new Promise((resolve) => {
     const modal = $("confirmModal");
     $("confirmTitle").textContent = title;
@@ -143,6 +143,7 @@ function uiConfirm({ title = "确认操作", message = "", confirmText = "确认
     const okBtn = $("confirmOk");
     const cancelBtn = $("confirmCancel");
     okBtn.textContent = confirmText;
+    cancelBtn.textContent = cancelText;
     okBtn.className = "btn " + (danger ? "danger" : "primary");
     openModal(modal);
 
@@ -1324,8 +1325,28 @@ async function runBatch(mode) {
     toast("请先打开一个漫画图片目录", "error");
     return;
   }
-  const force = $("forceRescan").checked;
-  if (force && (mode === "full" || mode === "ocr")) {
+  let force = $("forceRescan").checked;
+  const redo = mode === "full" || mode === "ocr";
+  if (!force && redo) {
+    // 已有页面数据的页不会重新检测（prepare_page 直接读旧 JSON），所以改了检测参数
+    // 再点「仅批量识别」看起来什么也没发生。这里明确问一句，别让用户以为是坏了。
+    const doneCount = (S.pages || []).filter((p) => p.has_doc).length;
+    if (doneCount > 0) {
+      const all = (S.pages || []).length;
+      const wantRedo = await uiConfirm({
+        title: "有页面已经识别过了",
+        message:
+          `本目录 ${all} 页里，有 ${doneCount} 页已经识别过。没勾「强制重扫」时，它们只会重跑 OCR，`
+          + `不会重新检测文字区域——所以调过检测参数也不会生效。\n\n`
+          + `要重新检测这 ${doneCount} 页吗？会清空这些页的译文与手工微调。`
+          + `\n（只想跑还没识别过的页，选右边的按钮。）`,
+        confirmText: `重新检测 ${doneCount} 页`,
+        cancelText: "只跑未识别的页",
+        danger: true,
+      });
+      force = wantRedo;
+    }
+  } else if (force && redo) {
     const ok = await uiConfirm({
       title: "强制重扫确认",
       message: "勾选「强制重扫」会重新检测每一页的文字区域，并清空已有译文与手工微调。确定继续吗？",
