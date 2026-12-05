@@ -380,6 +380,8 @@ function openPageContextMenu(e, pageName) {
 function renderPageList() {
   closePageContextMenu();
   updateSidebarSummary();
+  const sh = $("sidebarHint");
+  if (sh) sh.hidden = !S.pages.length;
   const list = $("pagelist");
   list.innerHTML = "";
   const items = filteredPages();
@@ -617,6 +619,9 @@ function updatePeekButton() {
   const btn = $("btnPeek");
   if (!btn) return;
   btn.disabled = !S.doc || !S.outExists;
+  const label = S.mode === "out" ? "按住临时看原图（或按住 Space）" : "按住临时看成图（或按住 Space）";
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
   const span = btn.querySelector("span");
   if (span) {
     span.textContent = S.mode === "out" ? "按住看原图" : "按住看成图";
@@ -879,15 +884,18 @@ function startAreaDrag(ev, dir) {
 
 function updateAreaHint() {
   const el = $("areaHint");
+  const resetBtn = $("btnResetArea");
   if (!el) return;
   const b = S.doc && S.sel != null ? S.doc.boxes.find((x) => x.id === S.sel) : null;
   const a = areaOf(b);
   if (!a) {
     el.textContent = "-";
+    if (resetBtn) resetBtn.hidden = true;
     return;
   }
   const manual = !!(b.style && b.style.area);
   el.textContent = `${a[2]}×${a[3]}` + (manual ? " · 手动" : " · 自动");
+  if (resetBtn) resetBtn.hidden = !manual;
 }
 
 function selectBox(id, additive) {
@@ -1082,6 +1090,7 @@ function populateBoxEditor(b) {
   $("fBg").value = b.bg ? rgbToHex(b.bg) : "#ffffff";
   $("fBg").disabled = !b.bg;
   updateAreaHint();
+  syncTweakDot(b);
 
   const r = b.polygon.reduce(
     (a, p) => [Math.min(a[0], p[0]), Math.min(a[1], p[1]), Math.max(a[2], p[0]), Math.max(a[3], p[1])],
@@ -1155,6 +1164,26 @@ function hexToRgb(h) {
   return m ? [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)] : [0, 0, 0];
 }
 
+function syncTweakDot(b) {
+  const dot = $("tweakDot");
+  if (!dot) return;
+  if (!b) {
+    dot.hidden = true;
+    return;
+  }
+  const st = b.style || {};
+  const inset = st.inset != null ? st.inset : 0.1;
+  const spacing = st.line_spacing || 1.12;
+  const col = st.color || [0, 0, 0];
+  const changed = Math.abs(inset - 0.1) > 1e-4 ||
+    Math.abs(spacing - 1.12) > 1e-4 ||
+    (st.dx || 0) !== 0 ||
+    (st.dy || 0) !== 0 ||
+    col[0] !== 0 || col[1] !== 0 || col[2] !== 0 ||
+    !!b.bg;
+  dot.hidden = !changed;
+}
+
 function applyEditor(silent) {
   if (!S.doc || S.sel == null) return;
   const b = S.doc.boxes.find((x) => x.id === S.sel);
@@ -1176,6 +1205,7 @@ function applyEditor(silent) {
   b.style.color = hexToRgb($("fColor").value);
   $("fColorHex").textContent = $("fColor").value.toUpperCase();
   b.bg = $("fBgAuto").checked ? null : hexToRgb($("fBg").value);
+  syncTweakDot(b);
   S.dirty = true;
   drawOverlay();
   if (!silent) scheduleAutoRender();
@@ -1437,7 +1467,7 @@ async function runBatch(mode) {
     waitJob(() => {
       openDir(S.dir, keep);
       if (mode === "ocr" && !force) {
-        toast("已按现有气泡框重跑文字识别（框和位置没动）。要重新检测气泡，勾「强制重扫」再运行。", "info");
+        toast("已按现有气泡框重跑文字识别（框和位置没动）。要重新检测气泡，在「全部运行 ▾」里勾「强制重扫」再运行。", "info");
       }
     });
   } catch (e) {
@@ -2503,12 +2533,17 @@ function bind() {
     if (menu.hidden) renderRecentMenu();
     menu.hidden = !menu.hidden;
     $("runMenu").hidden = true;
+    const pm = $("pageActionMenu");
+    if (pm) pm.hidden = true;
   };
 
   $("btnRunMenu").onclick = (e) => {
     e.stopPropagation();
     $("runMenu").hidden = !$("runMenu").hidden;
     $("recentMenu").hidden = true;
+    const pm = $("pageActionMenu");
+    if (pm) pm.hidden = true;
+    closePageContextMenu();
   };
 
   $("runMenu").querySelectorAll("[data-run-mode]").forEach((btn) => {
@@ -2517,6 +2552,32 @@ function bind() {
       runBatch(btn.dataset.runMode);
     };
   });
+
+  const syncForceRescanDot = () => {
+    const dot = $("forceRescanDot");
+    const chk = $("forceRescan");
+    if (dot && chk) dot.hidden = !chk.checked;
+  };
+  const forceRescanRow = $("forceRescan") && $("forceRescan").closest("label");
+  if (forceRescanRow) {
+    forceRescanRow.addEventListener("click", (e) => e.stopPropagation());
+  }
+  if ($("forceRescan")) {
+    $("forceRescan").addEventListener("change", syncForceRescanDot);
+    syncForceRescanDot();
+  }
+
+  const pageMenuBtn = $("btnPageMenu");
+  const pageActionMenu = $("pageActionMenu");
+  if (pageMenuBtn && pageActionMenu) {
+    pageMenuBtn.onclick = (e) => {
+      e.stopPropagation();
+      pageActionMenu.hidden = !pageActionMenu.hidden;
+      $("recentMenu").hidden = true;
+      $("runMenu").hidden = true;
+      closePageContextMenu();
+    };
+  }
 
   const pageCtxMenu = $("pageContextMenu");
   if (pageCtxMenu) {
@@ -2532,6 +2593,7 @@ function bind() {
   document.addEventListener("click", (e) => {
     if (!e.target.closest(".pathbox")) $("recentMenu").hidden = true;
     if (!e.target.closest(".split-btn")) $("runMenu").hidden = true;
+    if (pageActionMenu && !e.target.closest(".popover-wrap")) pageActionMenu.hidden = true;
     if (!e.target.closest("#pageContextMenu")) closePageContextMenu();
   });
 
@@ -2566,7 +2628,6 @@ function bind() {
     if (!ok) return;
     runBatch("full");
   };
-  $("btnRerender").onclick = () => runBatch("render");
 
   // 术语表：顶栏按钮 → 面板（查看 / 手改 / 重新提取 / 自动提取开关）
   $("btnGlossary").onclick = openGlossary;
@@ -2752,10 +2813,21 @@ function bind() {
   $("btnZoomIn").onclick = () => setZoom(S.zoom * 1.18);
   $("btnZoomOut").onclick = () => setZoom(S.zoom / 1.18);
 
+  const syncAutoRenderDot = () => {
+    const dot = $("autoRenderOffDot");
+    const chk = $("chkAutoRender");
+    if (dot && chk) dot.hidden = chk.checked;
+  };
   const savedAuto = localStorage.getItem("mt.autoRender");
   $("chkAutoRender").checked = savedAuto === null ? true : savedAuto === "1";
+  syncAutoRenderDot();
+  const autoRenderRow = $("chkAutoRender").closest("label");
+  if (autoRenderRow) {
+    autoRenderRow.addEventListener("click", (e) => e.stopPropagation());
+  }
   $("chkAutoRender").onchange = () => {
     localStorage.setItem("mt.autoRender", $("chkAutoRender").checked ? "1" : "0");
+    syncAutoRenderDot();
     if ($("chkAutoRender").checked) scheduleAutoRender(60);
     else {
       cancelAutoRender();
@@ -2763,10 +2835,51 @@ function bind() {
     }
   };
 
+  // 左右栏折叠控制
+  const applyPaneCollapse = () => {
+    const layout = document.querySelector(".layout");
+    if (!layout) return;
+    const hideSidebar = localStorage.getItem("mt.hideSidebar") === "1";
+    const hideEditor = localStorage.getItem("mt.hideEditor") === "1";
+    layout.classList.toggle("hide-sidebar", hideSidebar);
+    layout.classList.toggle("hide-editor", hideEditor);
+    const btnSb = $("btnToggleSidebar");
+    const btnEd = $("btnToggleEditor");
+    if (btnSb) btnSb.classList.toggle("on", !hideSidebar);
+    if (btnEd) btnEd.classList.toggle("on", !hideEditor);
+    if (S.doc) {
+      applyCanvasZoom();
+      setTimeout(applyCanvasZoom, 175);
+    }
+  };
+  if ($("btnToggleSidebar")) {
+    $("btnToggleSidebar").onclick = () => {
+      const next = localStorage.getItem("mt.hideSidebar") !== "1";
+      localStorage.setItem("mt.hideSidebar", next ? "1" : "0");
+      applyPaneCollapse();
+    };
+  }
+  if ($("btnToggleEditor")) {
+    $("btnToggleEditor").onclick = () => {
+      const next = localStorage.getItem("mt.hideEditor") !== "1";
+      localStorage.setItem("mt.hideEditor", next ? "1" : "0");
+      applyPaneCollapse();
+    };
+  }
+  applyPaneCollapse();
+
   // 这个位置在 bindClick 定义之前，用空值判断代替（旧 HTML 缓存时不至于抛错中断后面的绑定）
   const btnReocrPage = $("btnReocrPage");
-  if (btnReocrPage) btnReocrPage.onclick = reocrPage;
-  $("btnRedetect").onclick = redetect;
+  if (btnReocrPage) {
+    btnReocrPage.onclick = () => {
+      if (pageActionMenu) pageActionMenu.hidden = true;
+      reocrPage();
+    };
+  }
+  $("btnRedetect").onclick = () => {
+    if (pageActionMenu) pageActionMenu.hidden = true;
+    redetect();
+  };
   $("btnTranslatePage").onclick = translateCurrent;
   $("btnAddBox").onclick = () => setAddMode(!S.addMode);
   $("btnCancelAdd").onclick = () => setAddMode(false);
@@ -3042,6 +3155,7 @@ function bind() {
       setAddMode(false);
       $("recentMenu").hidden = true;
       $("runMenu").hidden = true;
+      if ($("pageActionMenu")) $("pageActionMenu").hidden = true;
       closePageContextMenu();
       if (!$("browseModal").hidden) closeModal($("browseModal"));
       if (!$("settingsModal").hidden) closeModal($("settingsModal"));

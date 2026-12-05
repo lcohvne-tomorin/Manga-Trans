@@ -27,6 +27,11 @@
         </svg>
       </span>
       <input id="dirInput" type="text" placeholder="选择或输入漫画图片目录路径…" spellcheck="false">
+      <button id="btnOpen" class="icon-btn-inline" type="button" title="打开输入的路径 (Enter)" aria-label="打开输入的路径">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="9 18 15 12 9 6"/>
+        </svg>
+      </button>
       <button id="btnRecent" class="icon-btn-inline" type="button" title="最近打开的目录" aria-label="最近打开的目录">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <polyline points="6 9 12 15 18 9"/>
@@ -42,7 +47,6 @@
         </svg>
         <span>浏览</span>
       </button>
-      <button id="btnOpen" class="btn secondary" type="button">打开</button>
     </div>
   </div>
 
@@ -53,48 +57,6 @@
       <span class="job-pill-track" id="jobTrack" hidden><span class="job-pill-fill" id="jobFill"></span></span>
     </button>
 
-    <div class="divider-v"></div>
-
-    <label class="toggle-chip" title="忽略已有结果，把每一页重新检测一遍（会覆盖该页已有译文）">
-      <input type="checkbox" id="forceRescan">
-      <span>强制重扫</span>
-    </label>
-
-    <div class="split-btn">
-      <button id="btnRunAll" class="btn primary" type="button" title="整目录全自动执行：检测 → 识别 → 翻译 → 嵌字">
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
-          <polygon points="6 4 20 12 6 20 6 4"/>
-        </svg>
-        <span>全部运行</span>
-      </button>
-      <button id="btnRunMenu" class="btn primary split-caret" type="button" title="分阶段批量运行" aria-label="更多批量运行选项">
-        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-          <polyline points="6 9 12 15 18 9"/>
-        </svg>
-      </button>
-      <div class="popover-menu align-right" id="runMenu" hidden>
-        <button class="menu-item" type="button" data-run-mode="full">
-          <span>全部运行</span><small>检测 + OCR + 翻译 + 嵌字</small>
-        </button>
-        <button class="menu-item" type="button" data-run-mode="ocr">
-          <span>重跑文字识别</span><small>只按现有气泡框重跑 OCR，不动你补的框；要重检气泡请勾「强制重扫」</small>
-        </button>
-        <button class="menu-item" type="button" data-run-mode="translate">
-          <span>仅批量翻译</span><small>按现有原文调用 API 翻译</small>
-        </button>
-        <button class="menu-item" type="button" data-run-mode="render">
-          <span>仅批量重绘</span><small>按现有译文重新擦除嵌字</small>
-        </button>
-      </div>
-    </div>
-
-    <button id="btnRerender" class="btn ghost" type="button" title="按已有译文重新嵌字，不重新识别也不重新翻译">
-      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
-      </svg>
-      <span>重新渲染</span>
-    </button>
-
     <button id="btnGlossary" class="btn ghost" type="button" title="整话术语表：把人名、称谓、专有名词钉死，整本 / 单页 / 单句都按同一套译法">
       <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
@@ -103,30 +65,68 @@
       <em class="gl-badge" id="glBadge">—</em>
     </button>
 
+    <div class="split-btn">
+      <button id="btnRunAll" class="btn primary" type="button" title="整目录全自动执行：检测 → 识别 → 翻译 → 嵌字">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+          <polygon points="6 4 20 12 6 20 6 4"/>
+        </svg>
+        <span>全部运行</span>
+      </button>
+      <button id="btnRunMenu" class="btn primary split-caret has-badge" type="button" title="分阶段批量运行" aria-label="更多批量运行选项">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="6 9 12 15 18 9"/>
+        </svg>
+        <span class="warn-dot" id="forceRescanDot" hidden></span>
+      </button>
+      <div class="popover-menu align-right" id="runMenu" hidden>
+        <button class="menu-item" type="button" data-run-mode="full">
+          <span>全部运行</span><small>检测 + OCR + 翻译 + 嵌字</small>
+        </button>
+        <button class="menu-item" type="button" data-run-mode="ocr">
+          <span>重跑文字识别</span><small>只按现有气泡框重跑 OCR，不动你补的框；要重检气泡请勾下方「强制重扫」</small>
+        </button>
+        <button class="menu-item" type="button" data-run-mode="translate">
+          <span>仅批量翻译</span><small>按现有原文调用 API 翻译</small>
+        </button>
+        <button class="menu-item" type="button" data-run-mode="render">
+          <span>仅批量重绘</span><small>按现有译文重新擦除嵌字</small>
+        </button>
+        <div class="menu-sep"></div>
+        <label class="menu-toggle-item" title="忽略已有结果，把每一页重新检测一遍（会覆盖该页已有译文）">
+          <div class="menu-toggle-text">
+            <span>强制重扫</span>
+            <small>重新检测全本气泡框（覆盖已有译文）</small>
+          </div>
+          <input type="checkbox" id="forceRescan">
+        </label>
+      </div>
+    </div>
+
     <div class="divider-v"></div>
 
-    <button id="btnTheme" class="btn icon-only ghost" type="button" title="切换浅色 / 深色主题" aria-label="切换主题">
-      <svg id="themeIconSun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden>
-        <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
-      </svg>
-      <svg id="themeIconMoon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
-      </svg>
-    </button>
+    <div class="topbar-utils">
+      <button id="btnTheme" class="btn icon-only ghost" type="button" title="切换浅色 / 深色主题" aria-label="切换主题">
+        <svg id="themeIconSun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden>
+          <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+        </svg>
+        <svg id="themeIconMoon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+        </svg>
+      </button>
 
-    <button id="btnShortcuts" class="btn icon-only ghost" type="button" title="快捷键说明 (?)" aria-label="快捷键说明">
-      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/>
-      </svg>
-    </button>
+      <button id="btnShortcuts" class="btn icon-only ghost" type="button" title="快捷键说明 (?)" aria-label="快捷键说明">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+        </svg>
+      </button>
 
-    <button id="btnSettings" class="btn ghost has-badge" type="button" title="API 与识别排版设置">
-      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
-      </svg>
-      <span>设置</span>
-      <span class="warn-dot" id="settingsBadge" hidden></span>
-    </button>
+      <button id="btnSettings" class="btn icon-only ghost has-badge" type="button" title="工作台设置（API / 识别与排版）" aria-label="工作台设置">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+        <span class="warn-dot" id="settingsBadge" hidden></span>
+      </button>
+    </div>
   </div>
 </header>
 
@@ -161,6 +161,8 @@
 
     <div class="pagelist" id="pagelist"></div>
 
+    <div class="sidebar-hint" id="sidebarHint" hidden>右键页面可从该页起批处理</div>
+
     <div class="sidebar-foot" id="sidebarFoot" hidden>
       <span class="out-label" id="outDirText" title="">输出：-</span>
       <button type="button" class="btn-mini" id="btnCopyOut" title="复制输出目录路径">复制</button>
@@ -171,16 +173,21 @@
   <section class="viewer">
     <div class="viewer-toolbar">
       <div class="toolbar-group">
+        <button class="btn icon-only sm ghost" id="btnToggleSidebar" type="button" title="折叠 / 展开页面目录" aria-label="切换页面目录显示">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/>
+          </svg>
+        </button>
+
         <div class="seg" role="tablist" aria-label="视图模式">
           <button class="segbtn active" type="button" data-mode="orig">原图</button>
           <button class="segbtn" type="button" data-mode="out">成图</button>
         </div>
 
-        <button class="btn sm ghost" id="btnPeek" type="button" title="按住临时对比原图（或按住空格键）" disabled>
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <button class="btn icon-only sm ghost" id="btnPeek" type="button" title="按住临时对比原图 / 成图（或按住 Space）" aria-label="按住对比原图或成图" disabled>
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>
           </svg>
-          <span>按住看原图</span>
         </button>
 
         <button class="btn sm ghost on" id="btnToggleOverlay" type="button" title="显示或隐藏检测框与标签（快捷键 H）">
@@ -190,34 +197,20 @@
           </svg>
           <span>框线</span>
         </button>
-      </div>
 
-      <!-- 补框方式选择器：只在补框模式出现，占住工具栏这一段的空位，
-           不再浮在画布上——画布可缩放滚动，浮层会跑到侧栏底下 -->
-      <div class="toolbar-group add-tools" id="addBoxBanner" hidden title="补框方式：矩形直接拖框，钢笔逐点描轮廓（N 键在两者间切换）">
-        <div class="seg seg-sm" id="addShapeSeg" role="group" aria-label="补框方式">
-          <button type="button" class="segbtn" data-shape="rect" title="按住左键拖出一个矩形（N 键进来时默认沿用上次选的方式）">矩形</button>
-          <button type="button" class="segbtn" data-shape="pen" title="逐点点击描轮廓：点回起点、双击或回车闭合，Backspace 撤销上一点（N 键可切到矩形）">钢笔</button>
+        <!-- 补框方式选择器：只在补框模式出现，占住工具栏这一段的空位，
+             不再浮在画布上——画布可缩放滚动，浮层会跑到侧栏底下 -->
+        <div class="toolbar-group add-tools" id="addBoxBanner" hidden title="补框方式：矩形直接拖框，钢笔逐点描轮廓（N 键在两者间切换）">
+          <div class="seg seg-sm" id="addShapeSeg" role="group" aria-label="补框方式">
+            <button type="button" class="segbtn" data-shape="rect" title="按住左键拖出一个矩形（N 键进来时默认沿用上次选的方式）">矩形</button>
+            <button type="button" class="segbtn" data-shape="pen" title="逐点点击描轮廓：点回起点、双击或回车闭合，Backspace 撤销上一点（N 键可切到矩形）">钢笔</button>
+          </div>
+          <button type="button" class="btn icon-only sm ghost" id="btnCancelAdd" title="退出补框 (Esc)">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/>
+            </svg>
+          </button>
         </div>
-        <button type="button" class="btn icon-only sm ghost" id="btnCancelAdd" title="退出补框 (Esc)">
-          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/>
-          </svg>
-        </button>
-      </div>
-
-      <div class="toolbar-group pager">
-        <button class="btn icon-only sm ghost" id="btnPrevPage" type="button" title="上一页 (PageUp)" disabled>
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="15 18 9 12 15 6"/>
-          </svg>
-        </button>
-        <span class="pager-label" id="pagePos">0 / 0</span>
-        <button class="btn icon-only sm ghost" id="btnNextPage" type="button" title="下一页 (PageDown)" disabled>
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="9 18 15 12 9 6"/>
-          </svg>
-        </button>
       </div>
 
       <div class="toolbar-group">
@@ -227,15 +220,41 @@
           </svg>
           <span>补框</span>
         </button>
-        <button class="btn sm" id="btnReocrPage" type="button" title="只按现有文本框重跑 OCR，保留你补的框、位置和译文">重识别文字</button>
-        <button class="btn sm" id="btnRedetect" type="button" title="重新检测气泡框并 OCR（会重建本页全部框）">重新检测</button>
         <button class="btn sm accent-soft" id="btnTranslatePage" type="button" title="仅翻译当前页并自动出图">翻译本页</button>
 
-        <label class="switch-inline" title="修改译文或样式后约 0.7 秒自动保存并出图；关闭后用 Ctrl+S 手动渲染">
-          <input type="checkbox" id="chkAutoRender" checked>
-          <span class="switch-track"><span class="switch-thumb"></span></span>
-          <span class="switch-label">自动渲染</span>
-        </label>
+        <div class="popover-wrap">
+          <button class="btn sm ghost has-badge" id="btnPageMenu" type="button" title="本页更多操作与自动渲染设置" aria-label="本页更多操作">
+            <span>本页</span>
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="6 9 12 15 18 9"/>
+            </svg>
+            <span class="warn-dot" id="autoRenderOffDot" hidden></span>
+          </button>
+          <div class="popover-menu align-right" id="pageActionMenu" hidden>
+            <button class="menu-item" id="btnReocrPage" type="button">
+              <span>重识别文字</span>
+              <small>按现有气泡框重跑 OCR，保留框与译文</small>
+            </button>
+            <button class="menu-item" id="btnRedetect" type="button">
+              <span>重新检测气泡框</span>
+              <small>重建本页全部框并 OCR（清空本页译文）</small>
+            </button>
+            <div class="menu-sep"></div>
+            <label class="menu-toggle-item" title="修改译文或样式后约 0.7 秒自动保存并出图；关闭后用 Ctrl+S 手动渲染">
+              <div class="menu-toggle-text">
+                <span>自动渲染</span>
+                <small>编辑停手 0.7s 自动出图；关闭后按 Ctrl+S</small>
+              </div>
+              <input type="checkbox" id="chkAutoRender" checked>
+            </label>
+          </div>
+        </div>
+
+        <button class="btn icon-only sm ghost" id="btnToggleEditor" type="button" title="折叠 / 展开属性面板" aria-label="切换属性面板显示">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/>
+          </svg>
+        </button>
       </div>
     </div>
 
@@ -267,8 +286,12 @@
       </div>
     </div>
 
-    <!-- 缩放条挂在 .viewer 上（不是可滚动的 .canvas-wrap），放大后也不会跟着内容跑掉 -->
+    <!-- 缩放与翻页条挂在 .viewer 上（不是可滚动的 .canvas-wrap），放大后也不会跟着内容跑掉 -->
     <div class="zoom-hud" id="zoomHud" hidden>
+      <button type="button" class="hud-btn" id="btnPrevPage" title="上一页 (PageUp)" aria-label="上一页" disabled>‹</button>
+      <span class="hud-val hud-page" id="pagePos">0 / 0</span>
+      <button type="button" class="hud-btn" id="btnNextPage" title="下一页 (PageDown)" aria-label="下一页" disabled>›</button>
+      <div class="hud-sep"></div>
       <button type="button" class="hud-btn" id="btnZoomFit" title="自适应画布 (0)">适应</button>
       <div class="hud-sep"></div>
       <button type="button" class="hud-btn" id="btnZoomOut" title="缩小 (-)">−</button>
@@ -349,6 +372,11 @@
               <polyline points="9 18 15 12 9 6"/>
             </svg>
           </button>
+          <button type="button" class="btn icon-only sm ghost danger-icon" id="btnDelete" title="删除此文本框 (D)" aria-label="删除此文本框">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+            </svg>
+          </button>
         </div>
       </div>
 
@@ -382,11 +410,10 @@
         <div class="field-head">
           <label class="field-label" for="fTgt">译文</label>
           <div class="field-tools">
-            <span class="muted small" id="tgtHint">回车换行 / 竖排起新列</span>
             <button type="button" class="btn-mini" id="btnRetrans" title="只重新翻译当前框，不跑整页（快捷键 T）">重翻译</button>
           </div>
         </div>
-        <textarea id="fTgt" rows="3" spellcheck="false" placeholder="输入中文译文，停手后自动嵌字…"></textarea>
+        <textarea id="fTgt" rows="3" spellcheck="false" placeholder="输入中文译文（回车换行 / 竖排起新列），停手后自动嵌字…"></textarea>
       </div>
 
       <div class="card">
@@ -399,7 +426,7 @@
               <button type="button" class="segbtn" data-dir="h">横排</button>
               <button type="button" class="segbtn" data-dir="v">竖排</button>
             </div>
-            <button type="button" class="btn sm" id="btnApplyDir" title="把当前排版方向应用到本页所有框">应用到本页</button>
+            <button type="button" class="btn sm ghost" id="btnApplyDir" title="把当前排版方向应用到本页所有框">应用全页</button>
           </div>
         </div>
 
@@ -443,13 +470,13 @@
           <label>文字区</label>
           <div class="prop-ctrl row-gap spread">
             <span class="mono-pill" id="areaHint">-</span>
-            <button type="button" class="btn sm" id="btnResetArea" title="清掉手动拖出的区域，改回按气泡轮廓自动算">按气泡重置</button>
+            <button type="button" class="btn sm ghost" id="btnResetArea" hidden title="清掉手动拖出的区域，改回按气泡轮廓自动算">按气泡重置</button>
           </div>
         </div>
       </div>
 
-      <details class="card collapsible" open>
-        <summary class="card-title">微调与擦除</summary>
+      <details class="card collapsible" id="tweakDetails">
+        <summary class="card-title"><span>微调与擦除</span><span class="tweak-dot" id="tweakDot" hidden title="此框已修改默认微调参数"></span></summary>
         <div class="grid-2">
           <div class="mini-field">
             <label for="fInset">边距</label>
@@ -491,7 +518,6 @@
 
       <div class="inspector-foot">
         <div class="meta-line" id="boxMeta"></div>
-        <button class="btn sm danger full" id="btnDelete" type="button">删除此文本框</button>
       </div>
     </div>
   </aside>
@@ -626,7 +652,7 @@
           <span class="preset-chip state" data-dpreset="custom"
                 title="拖动或改写任一参数后亮起：当前值不再等于任何一档预设">自定义</span>
         </div>
-        <p class="hint-inline">点预设会把下面 8 个滑块一起推到对应位置；之后动任意一个滑块，灵敏度就变成「自定义」。改完不会立刻重扫，要重检才生效（顶栏勾「强制重扫」）。</p>
+        <p class="hint-inline">点预设会把下面 8 个滑块一起推到对应位置；之后动任意一个滑块，灵敏度就变成「自定义」。改完不会立刻重扫，要重检才生效（在「全部运行 ▾」里勾「强制重扫」）。</p>
 
         <div class="det-list mt-10">
           <div class="det-row">

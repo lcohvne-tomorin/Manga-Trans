@@ -2329,6 +2329,41 @@ class TestPageContextMenuAndPartialRun(unittest.TestCase):
                 else:
                     os.environ["MT_DETECT_WORKERS"] = old_workers
 
+    def test_workspace_ui_layout_hierarchy_and_wiring(self):
+        html = (ROOT / "manga_trans" / "web" / "static" / "index.html").read_text(encoding="utf-8")
+        js = (ROOT / "manga_trans" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+
+        self.assertNotIn('id="btnRerender"', html)
+        self.assertNotIn('$("btnRerender").onclick', js)
+
+        # #runMenu 包含「强制重扫」，#pageActionMenu 收纳单页低频动作与自动渲染开关
+        run_menu_m = re.search(r'id="runMenu"[\s\S]*?</header>', html)
+        self.assertIsNotNone(run_menu_m)
+        self.assertIn('id="forceRescan"', run_menu_m.group(0))
+
+        page_menu_m = re.search(r'id="pageActionMenu"[\s\S]*?<div class="canvas-wrap"', html)
+        self.assertIsNotNone(page_menu_m)
+        for pid in ("btnReocrPage", "btnRedetect", "chkAutoRender"):
+            self.assertIn(f'id="{pid}"', page_menu_m.group(0))
+
+        # 翻页器位于底部悬浮条 #zoomHud 内
+        hud_m = re.search(r'id="zoomHud"[\s\S]*?</section>', html)
+        self.assertIsNotNone(hud_m)
+        for pid in ("btnPrevPage", "pagePos", "btnNextPage"):
+            self.assertIn(f'id="{pid}"', hud_m.group(0))
+
+        # 侧栏折叠按钮与默认折叠的微调面板存在
+        for pid in ("btnToggleSidebar", "btnToggleEditor", "tweakDetails", "tweakDot"):
+            self.assertIn(f'id="{pid}"', html)
+        self.assertIsNone(re.search(r'<details\b[^>]*id="tweakDetails"[^>]*\bopen\b', html))
+
+        # app.js 引用的所有 $("...") ID 均存在，且接入折叠与提示点逻辑
+        html_ids = set(re.findall(r'id="([^"]+)"', html))
+        js_ids = set(re.findall(r'\$\("([^"]+)"\)', js))
+        self.assertEqual(sorted(js_ids - html_ids), [])
+        for sym in ("applyPaneCollapse", "syncTweakDot", "pageActionMenu"):
+            self.assertIn(sym, js)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
