@@ -1305,6 +1305,31 @@ async function redetect() {
   }
 }
 
+/* 只重跑本页 OCR：不重新检测气泡框，用户补的框和位置全部保留。
+   和「重新检测」（redetect，会重建全部框）分开，避免重识别文字时把手工框冲掉。 */
+async function reocrPage() {
+  if (!S.cur) return;
+  const name = S.cur;
+  const n = (S.doc && S.doc.boxes ? S.doc.boxes.length : 0);
+  if (!n) {
+    toast("本页还没有文本框，先点「重新检测」", "error");
+    return;
+  }
+  setJobPill("正在重识别文字…", "running", 40);
+  try {
+    // 先把编辑器里未保存的改动手动存掉，否则服务端读盘会用旧数据
+    await saveDoc();
+    const d = await api("/api/page/ocr-all", { dir: S.dir, name });
+    applyPagePayload(d);
+    await renderCurrent({ silent: true });
+    setJobPill("文字已重识别", "done");
+    toast(`已重跑 ${n} 个框的识别，气泡框和位置没动`, "done");
+  } catch (e) {
+    setJobPill("识别失败", "error");
+    toast(String(e.message), "error");
+  }
+}
+
 async function translateCurrent() {
   if (!S.cur) return;
   const name = S.cur;
@@ -1327,26 +1352,10 @@ async function runBatch(mode) {
   }
   let force = $("forceRescan").checked;
   const redo = mode === "full" || mode === "ocr";
-  if (!force && redo) {
-    // 已有页面数据的页不会重新检测（prepare_page 直接读旧 JSON），所以改了检测参数
-    // 再点「仅批量识别」看起来什么也没发生。这里明确问一句，别让用户以为是坏了。
-    const doneCount = (S.pages || []).filter((p) => p.has_doc).length;
-    if (doneCount > 0) {
-      const all = (S.pages || []).length;
-      const wantRedo = await uiConfirm({
-        title: "有页面已经识别过了",
-        message:
-          `本目录 ${all} 页里，有 ${doneCount} 页已经识别过。没勾「强制重扫」时，程序只重跑文字识别（OCR），`
-          + `不会重新检测气泡位置——所以调过检测参数也不会生效。\n\n`
-          + `要连气泡检测一起重来吗？会清空这 ${doneCount} 页的译文与手工微调。`
-          + `\n（只想重跑 OCR、保留现有检测框和译文，选右边的按钮。）`,
-        confirmText: `重新检测 ${doneCount} 页`,
-        cancelText: "只重跑 OCR",
-        danger: true,
-      });
-      force = wantRedo;
-    }
-  } else if (force && redo) {
+  // 「重跑文字识别」本身就不重建气泡框（只按现有框重跑 OCR），所以不再弹
+  // 「要不要重新检测」的二选一——那个弹窗的主按钮是破坏性的，反而容易点错。
+  // 想连气泡一起重来，勾顶栏的「强制重扫」，那里有自己的警告。
+  if (force && redo) {
     const ok = await uiConfirm({
       title: "强制重扫确认",
       message: "勾选「强制重扫」会重新检测每一页的文字区域，并清空已有译文与手工微调。确定继续吗？",
@@ -1358,7 +1367,12 @@ async function runBatch(mode) {
   try {
     await api("/api/run", { dir: S.dir, mode: mode || "full", force });
     const keep = S.cur;
-    waitJob(() => openDir(S.dir, keep));
+    waitJob(() => {
+      openDir(S.dir, keep);
+      if (mode === "ocr" && !force) {
+        toast("已按现有气泡框重跑文字识别（框和位置没动）。要重新检测气泡，勾「强制重扫」再运行。", "info");
+      }
+    });
   } catch (e) {
     toast(String(e.message), "error");
   }
@@ -2583,6 +2597,9 @@ function bind() {
     }
   };
 
+  // 这个位置在 bindClick 定义之前，用空值判断代替（旧 HTML 缓存时不至于抛错中断后面的绑定）
+  const btnReocrPage = $("btnReocrPage");
+  if (btnReocrPage) btnReocrPage.onclick = reocrPage;
   $("btnRedetect").onclick = redetect;
   $("btnTranslatePage").onclick = translateCurrent;
   $("btnAddBox").onclick = () => setAddMode(!S.addMode);

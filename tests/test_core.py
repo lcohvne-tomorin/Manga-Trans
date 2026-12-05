@@ -18,6 +18,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import numpy as np
+from PIL import Image
+
 from manga_trans import config as cfg_mod
 from manga_trans import models, render, store
 from manga_trans.models import PageDoc, SchemaVersionError, Style, TextBox
@@ -660,6 +663,62 @@ class TextBlockSplitTest(unittest.TestCase):
         self.assertTrue(out[0].startswith("<"), out[0])
         units = sum(len(line) for line in ocr.split_text_block(im))
         self.assertEqual(len(eng.seen), units, "空白块不该送进模型")
+
+
+class ReocrKeepsBoxesTest(unittest.TestCase):
+    """「只重跑 OCR」不许动用户自己的框，也不许把手上已有的原文抹掉。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.src = Path(self.tmp.name) / "book"
+        self.src.mkdir()
+        Image.new("RGB", (120, 160), "white").save(self.src / "p1.jpg")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _doc(self, boxes):
+        return PageDoc(page="p1.jpg", width=120, height=160, boxes=boxes, lang="ja")
+
+    def test_empty_result_keeps_existing_text_when_asked(self):
+        import manga_trans.pipeline as pl
+        from manga_trans import ocr as ocr_mod
+        box = TextBox(id=7, polygon=[[10, 10], [100, 10], [100, 100], [10, 100]],
+                      kind="bubble", src_text="手打的原文", tgt_text="手打的译文", enabled=True)
+        doc = self._doc([box])
+
+        real_block = ocr_mod.recognize_block
+        real_get = ocr_mod.get_engine
+        ocr_mod.get_engine = lambda lang: object()
+        ocr_mod.recognize_block = lambda eng, crops, batch=8: ["" for _ in crops]
+        try:
+            pl.ocr_and_save(self.src, doc, np.zeros((160, 120, 3), np.uint8), {"render": {}},
+                            keep_existing_text=True)
+        finally:
+            ocr_mod.recognize_block = real_block
+            ocr_mod.get_engine = real_get
+
+        self.assertEqual(doc.boxes[0].src_text, "手打的原文", "读不出字时不许抹掉手打原文")
+        self.assertTrue(doc.boxes[0].enabled, "框不许被自动关掉")
+
+    def test_empty_result_clears_text_by_default(self):
+        """普通检测流程（新检出的框）里，空白框还是要清空并关掉。"""
+        import manga_trans.pipeline as pl
+        from manga_trans import ocr as ocr_mod
+        box = TextBox(id=1, polygon=[[10, 10], [100, 10], [100, 100], [10, 100]],
+                      kind="bubble", src_text="旧原文", enabled=True)
+        doc = self._doc([box])
+        real_block = ocr_mod.recognize_block
+        real_get = ocr_mod.get_engine
+        ocr_mod.get_engine = lambda lang: object()
+        ocr_mod.recognize_block = lambda eng, crops, batch=8: ["" for _ in crops]
+        try:
+            pl.ocr_and_save(self.src, doc, np.zeros((160, 120, 3), np.uint8), {"render": {}})
+        finally:
+            ocr_mod.recognize_block = real_block
+            ocr_mod.get_engine = real_get
+        self.assertEqual(doc.boxes[0].src_text, "")
+        self.assertFalse(doc.boxes[0].enabled)
 
 
 class SingleBoxTranslateTest(unittest.TestCase):

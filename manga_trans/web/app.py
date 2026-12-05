@@ -392,10 +392,36 @@ def reocr(req: OcrReq):
     engine = ocr_mod.get_engine(doc.lang or "ja")
     try:
         crop = ocr_mod.crop_text_region(img, box.polygon)
-        text = engine.recognize(crop)
+        # 走 recognize_block 而不是 recognize：一块里可能有多行文字，
+        # 整块压成 224×224 会糊成一团（见 ocr.split_text_block 的注释）。
+        text = ocr_mod.recognize_block(engine, [crop])[0]
     except Exception as e:
         raise HTTPException(500, str(e))
     return {"text": text}
+
+
+@app.post("/api/page/ocr-all")
+def reocr_page(req: PageReq):
+    """只重跑本页的 OCR，**不重新检测气泡框**。
+
+    用户手工补的框、拖过的位置、文字框的样式与已有译文全部保留，只把原文按当前
+    算法重算一遍。和「重新识别」（`/api/page/detect`，会重建全部框）区分开：
+    改了 OCR 逻辑或者觉得某页认错字时，用这个不会把补的框冲掉。
+    """
+    _assert_idle("重识别文字")
+    src = Path(req.dir)
+    doc = store.load_page(src, req.name)
+    if doc is None or not doc.boxes:
+        raise HTTPException(400, "这一页还没有文本框，请先点「重新识别」检测气泡")
+    try:
+        img = det.load_image(str(src / req.name))
+        # 框是用户自己的：这次读不出字的块保留原原文，不抹掉手打的内容
+        doc = pipeline.ocr_and_save(src, doc, img, cfg_mod.load_config(),
+                                    keep_existing_text=True)
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(500, f"识别失败：{e}")
+    return _doc_payload(src, doc)
 
 
 @app.post("/api/page/translate")
@@ -765,7 +791,10 @@ def _run_job(req: RunReq) -> None:
                         continue
                 try:
                     _progress("识别", i, total, f"{p.name} 识别文字中（{i}/{total}）")
-                    docs.append(pipeline.ocr_and_save(src, doc, img, cfg))
+                    docs.append(pipeline.ocr_and_save(
+                        src, doc, img, cfg,
+                        # force=false 的重跑：框沿用盘上已有的（可能含手工补的框）
+                        keep_existing_text=req.mode == "ocr" and not req.force))
                 except _Cancelled:
                     raise
                 except Exception as e:

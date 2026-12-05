@@ -103,7 +103,8 @@ def detect_only(src_dir: str | Path, page_name: str, cfg: dict,
     return doc, img
 
 
-def ocr_and_save(src_dir: str | Path, doc: PageDoc, img, cfg: dict) -> PageDoc:
+def ocr_and_save(src_dir: str | Path, doc: PageDoc, img, cfg: dict,
+                 keep_existing_text: bool = False) -> PageDoc:
     """逐框 OCR 并把页面数据落盘（检测之后的第二步）。
 
     裁剪逐框做（会失败），识别**整页一次批量送进模型**：自回归解码在 batch 维上是
@@ -112,6 +113,9 @@ def ocr_and_save(src_dir: str | Path, doc: PageDoc, img, cfg: dict) -> PageDoc:
     日文走 `recognize_block`：一块文字先按书写方向切成行、长行再切成小块。
     manga-ocr 的预处理会把输入硬压成 224×224，整段文字直接送进去必糊
     （详见 ocr.split_text_block 的注释）。
+
+    keep_existing_text：给「只重跑 OCR」用。框是用户自己的（可能手工补的、原文可能
+    手打过），重跑时如果这一块读不出字，就保留原来的原文，不把手上已有的东西抹掉。
     """
     src_dir = Path(src_dir)
     engine = ocr_mod.get_engine(doc.lang)
@@ -138,6 +142,10 @@ def ocr_and_save(src_dir: str | Path, doc: PageDoc, img, cfg: dict) -> PageDoc:
                 b.enabled = False
             continue
         text = texts[i]
+        if not text and keep_existing_text and (b.src_text or "").strip():
+            # 同一块以前认得出、这次认不出（多半是空白或线稿），别把旧原文清掉
+            b.note = "重跑 OCR 没读出文字，保留了原来的原文"
+            continue
         b.src_text = text
         if text and store.is_sfx(text):
             b.kind = "sfx"
