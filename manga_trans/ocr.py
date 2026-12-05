@@ -421,8 +421,7 @@ def crop_text_region(img_rgb: np.ndarray, polygon: list[list[int]], pad: int = 6
 # 先把一块文字按书写方向切成行，长的行再切成「宽高比不超过 CHUNK_MAX_RATIO 的小块」，
 # 这样每次送进模型的都是一小段文字，压扁比例可接受。
 
-CHUNK_MAX_RATIO = 6.0      # 横排单块 长边/短边 上限（约 6 个字）
-CHUNK_MAX_RATIO_V = 12.0   # 竖排放宽：一列 6~12 字本来就是模型见过的正常形状
+CHUNK_MAX_RATIO = 10.0     # 单块 长边/短边 上限（约 10 个字）
 INK_THRESHOLD = 160        # 判定「有墨」的灰度阈值
 
 
@@ -505,11 +504,14 @@ def _tight(img: Image.Image, pad: int = 2) -> Image.Image:
 
 
 def _split_long(img: Image.Image, horizontal: bool,
-                max_ratio: float | None = None) -> list[Image.Image]:
-    """把一行沿阅读方向切成若干块，切点尽量落在字与字的缝隙里。"""
+                max_ratio: float = CHUNK_MAX_RATIO) -> list[Image.Image]:
+    """把一行沿阅读方向切成若干块，切点尽量落在字与字的缝隙里。
+
+    10 是实测出来的：把同一批整段文字按 6 / 8 / 10 / 12 / 14 倍切块，10 倍的总
+    字符错误率最低（16% vs 6 倍的 30%）；再大就抖得厉害（12 倍时某个切点正好
+    切穿关键词，单页错到 54%）。大约 10 个字一块，正好是模型训练时见过的长度。
+    """
     img = _tight(img)
-    if max_ratio is None:
-        max_ratio = CHUNK_MAX_RATIO if horizontal else CHUNK_MAX_RATIO_V
     m = _ink_mask(img)
     if horizontal:
         prof, short = m.sum(axis=0), img.height
@@ -522,11 +524,21 @@ def _split_long(img: Image.Image, horizontal: bool,
 
     gaps = _gaps(prof, 0)
     cuts = [0]
+    lo = max(1, int(short * 0.55))
     while long_side - cuts[-1] > limit:
-        target = cuts[-1] + limit
-        # 只接受「完整落在这一段里、且离起点足够远」的缝隙，否则硬切
-        cand = [g[1] for g in gaps if cuts[-1] + short * 0.6 < g[1] <= target]
-        cuts.append(cand[-1] if cand else target)
+        start = cuts[-1]
+        target = start + limit
+        # 优先切在空白缝隙里；没有缝隙就在窗口内挑「墨最少」的那一列。
+        # 直接按 limit 硬切会切穿半个字（实测「再録版」被切成「再金永片反」）。
+        cand = [g[1] for g in gaps if start + lo < g[1] <= target]
+        if cand:
+            cuts.append(cand[-1])
+        else:
+            win = prof[start + lo:target]
+            if len(win):
+                cuts.append(start + lo + int(np.argmin(win)))
+            else:
+                cuts.append(target)
     cuts.append(long_side)
     out = []
     for i in range(len(cuts) - 1):
