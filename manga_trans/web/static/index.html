@@ -306,6 +306,18 @@
         </div>
       </div>
 
+      <div class="multi-sel" id="multiSel" hidden>
+        <div class="multi-sel-head">
+          <span id="multiSelCount">已选中 0 个文本框</span>
+          <button type="button" class="btn ghost sm" id="btnMultiClear">取消选择</button>
+        </div>
+        <div class="overview-actions">
+          <button type="button" class="btn sm danger" id="btnMultiDelete">删除所选 (D)</button>
+          <button type="button" class="btn sm" id="btnMultiEnable">全部启用</button>
+          <button type="button" class="btn sm" id="btnMultiDisable">全部跳过</button>
+        </div>
+      </div>
+
       <div class="section-head">
         <span>文本框列表</span>
         <span class="muted small" id="boxListCount">0</span>
@@ -722,6 +734,9 @@
         <div class="sc-item"><kbd>N</kbd><span>开启 / 退出补框模式</span></div>
         <div class="sc-item"><kbd>P</kbd><span>用钢笔补框（逐点描文字轮廓）</span></div>
         <div class="sc-item"><kbd>Backspace</kbd> / <kbd>Enter</kbd><span>钢笔：撤销上一点 / 闭合</span></div>
+        <div class="sc-item"><kbd>左键拖拽</kbd><span>在空白处框选多个文本框（批量删除/启用）</span></div>
+        <div class="sc-item"><kbd>Ctrl</kbd> / <kbd>Shift</kbd> + 点击<span>增加或取消单个框</span></div>
+        <div class="sc-item"><kbd>D</kbd><span>删除选中的文本框（支持批量）</span></div>
         <div class="sc-item"><kbd>E</kbd><span>切换当前框「处理 / 跳过」</span></div>
         <div class="sc-item"><kbd>T</kbd><span>重新翻译当前框（不跑整页）</span></div>
         <div class="sc-item"><kbd>H</kbd><span>显示 / 隐藏框线覆盖层</span></div>

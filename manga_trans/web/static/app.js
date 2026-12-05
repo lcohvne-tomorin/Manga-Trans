@@ -19,6 +19,9 @@ const S = {
   peeking: false,
   showOverlay: true,
   sel: null,
+  // 批量选中：selSet 里是所有被选中的框 id；sel 是其中之一（主框/锚点），
+  // 右栏精修面板、单框快捷键（E/T 等）仍然只看 sel。单选时集合里就一个元素。
+  selSet: new Set(),
   addMode: false,
   // 老版本存过 "lasso"，统一迁移到 "pen"（套索已换成钢笔）
   addShape: (() => { try { const v = localStorage.getItem("mt.addShape"); return (v === "pen" || v === "lasso") ? "pen" : "rect"; } catch (e) { return "rect"; } })(),
@@ -479,6 +482,7 @@ function applyPagePayload(data) {
   S.outVersion = data.version || 0;
   S.fonts = data.fonts || [];
   S.sel = null;
+  S.selSet.clear();
   S.dirty = false;
   S.saveConflict = false;
   syncCurrentPageMeta();
@@ -602,7 +606,7 @@ function drawOverlay() {
     if (!b.enabled) cls += " off";
     else if (b.kind === "sfx") cls += " sfx";
     else if (b.kind === "free") cls += " free";
-    if (S.sel === b.id) cls += " sel";
+    if (S.selSet.has(b.id)) cls += " sel";
     poly.setAttribute("class", cls);
     svg.appendChild(poly);
 
@@ -612,7 +616,7 @@ function drawOverlay() {
     hit.style.pointerEvents = S.addMode ? "none" : "all";
     hit.onclick = (ev) => {
       ev.stopPropagation();
-      selectBox(b.id);
+      selectBox(b.id, ev.ctrlKey || ev.metaKey || ev.shiftKey);
     };
     svg.appendChild(hit);
 
@@ -665,6 +669,14 @@ function docPoint(e) {
   ];
 }
 
+// 框的外接矩形 [minX, minY, maxX, maxY]，框选用它做相交判断：
+// 不要求整框落在选框里，扫过就算选中，斜着拖一排气泡时更好用。
+function boxBBox(b) {
+  const xs = b.polygon.map((p) => p[0]);
+  const ys = b.polygon.map((p) => p[1]);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
 function handleXY(a, dir) {
   const [x, y, w, h] = a;
   const cx = x + w / 2, cy = y + h / 2;
@@ -699,6 +711,9 @@ function syncAreaEls(a) {
 function drawTextArea() {
   areaEls = null;
   if (!S.doc || S.sel == null || S.addMode) return;
+  // 多选时不显示文字区把手：一次只精修一个框，把手压在锚点框中心还会
+  // 抢走「从这里再拖一次框选」的那一下
+  if (S.selSet.size > 1) return;
   const b = S.doc.boxes.find((x) => x.id === S.sel);
   if (!b) return;
   const a = areaOf(b);
@@ -710,7 +725,18 @@ function drawTextArea() {
   rect.setAttribute("class", "tarea");
   rect.style.pointerEvents = "all";
   rect.style.cursor = "move";
-  rect.addEventListener("pointerdown", (e) => startAreaDrag(e, "move"));
+  rect.addEventListener("pointerdown", (e) => {
+    // 文字区压在框上面，选中框的中心点其实是这个把手。Ctrl/Shift 点击是用来
+    // 加减选的，这时候别启动拖动，交给下面的 click 去切换选中状态。
+    if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+    startAreaDrag(e, "move");
+  });
+  rect.addEventListener("click", (e) => {
+    if (e.ctrlKey || e.metaKey || e.shiftKey) {
+      e.stopPropagation();
+      selectBox(b.id, true);
+    }
+  });
   svg.appendChild(rect);
 
   const hs = Math.max(8, Math.round((S.doc.width || 900) / 100));
@@ -810,10 +836,38 @@ function updateAreaHint() {
   el.textContent = `${a[2]}×${a[3]}` + (manual ? " · 手动" : " · 自动");
 }
 
-function selectBox(id) {
-  S.sel = id;
+function selectBox(id, additive) {
+  if (id == null) {
+    S.selSet.clear();
+    S.sel = null;
+  } else if (additive) {
+    // Ctrl / Shift + 点击：在已有选择上加一个或减一个，方便框选后再手工微调
+    if (S.selSet.has(id)) {
+      S.selSet.delete(id);
+      if (S.sel === id) S.sel = S.selSet.size ? Array.from(S.selSet).pop() : null;
+    } else {
+      S.selSet.add(id);
+      S.sel = id;
+    }
+  } else {
+    S.selSet.clear();
+    S.selSet.add(id);
+    S.sel = id;
+  }
   drawOverlay();
   showInspector();
+}
+
+function setSelection(ids) {
+  S.selSet = new Set(ids);
+  S.sel = S.selSet.size ? Array.from(S.selSet)[0] : null;
+  drawOverlay();
+  showInspector();
+}
+
+function selectedBoxes() {
+  if (!S.doc) return [];
+  return S.doc.boxes.filter((b) => S.selSet.has(b.id));
 }
 
 function stepBox(delta) {
@@ -855,6 +909,14 @@ function showInspector() {
     return;
   }
   const b = S.sel != null ? S.doc.boxes.find((x) => x.id === S.sel) : null;
+  // 框选出一堆框时，精修面板没有意义（一次只能改一个）；改显示「已选 N 个」的批量操作条
+  if (selectedBoxes().length > 1) {
+    empty.hidden = true;
+    overview.hidden = false;
+    body.hidden = true;
+    renderOverview();
+    return;
+  }
   if (!b) {
     empty.hidden = true;
     overview.hidden = false;
@@ -886,6 +948,15 @@ function renderOverview() {
   }
   $("boxListCount").textContent = `${total} 项`;
 
+  const picked = selectedBoxes();
+  const multi = $("multiSel");
+  if (multi) {
+    multi.hidden = picked.length < 2;
+    if (picked.length >= 2) {
+      $("multiSelCount").textContent = `已选中 ${picked.length} 个文本框`;
+    }
+  }
+
   const list = $("boxList");
   list.innerHTML = "";
   if (!total) {
@@ -895,7 +966,7 @@ function renderOverview() {
 
   S.doc.boxes.forEach((b) => {
     const card = document.createElement("div");
-    card.className = "box-card" + (b.enabled ? "" : " disabled");
+    card.className = "box-card" + (b.enabled ? "" : " disabled") + (S.selSet.has(b.id) ? " on" : "");
     const kindCls = b.kind === "sfx" ? "sfx" : b.kind === "free" ? "free" : "";
     const kindTxt = KIND_LABELS[b.kind] || b.kind;
     const tgt = (b.tgt_text || "").trim() || (b.enabled ? "（待翻译）" : "（已跳过）");
@@ -922,7 +993,7 @@ function renderOverview() {
       await saveDoc();
       scheduleAutoRender(300);
     });
-    card.addEventListener("click", () => selectBox(b.id));
+    card.addEventListener("click", (e) => selectBox(b.id, e.ctrlKey || e.metaKey || e.shiftKey));
     list.appendChild(card);
   });
 }
@@ -1651,7 +1722,7 @@ function setupViewportInteractions() {
     setZoom(S.zoom * factor, e);
   }, { passive: false });
 
-  // 中键拖拽平移，或在空白处左键拖拽平移
+  // 中键拖拽平移；左键在画布空白处拖出选框（批量选中文本框）
   wrap.addEventListener("mousedown", (e) => {
     if (!S.doc) return;
     const onCanvasBg = e.target === wrap;
@@ -1682,10 +1753,80 @@ function setupViewportInteractions() {
   // 点画布外空白区取消选中框，回到本页概览列表
   wrap.addEventListener("click", (e) => {
     if (e.target === wrap && S.sel != null && !S.addMode) {
-      S.sel = null;
-      drawOverlay();
-      showInspector();
+      selectBox(null);
     }
+  });
+
+  // ---- 左键框选：在画布上拖出矩形，松手后选中与矩形相交的所有文本框 ----
+  let marquee = null;
+
+  wrap.addEventListener("mousedown", (e) => {
+    if (!S.doc || e.button !== 0 || S.addMode) return;
+    const canvas = $("canvas");
+    const onCanvas = e.target === $("overlay") || e.target === $("pageImg") || e.target === canvas;
+    if (!onCanvas) return;   // 点在框上（.hit）交给已有的点选逻辑
+    e.preventDefault();
+    const start = docPoint(e);
+    const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+    const base = additive ? new Set(S.selSet) : new Set();
+    const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    rect.setAttribute("class", "marquee");
+    rect.setAttribute("x", start[0]);
+    rect.setAttribute("y", start[1]);
+    rect.setAttribute("width", 0);
+    rect.setAttribute("height", 0);
+    $("overlay").appendChild(rect);
+    marquee = { start, rect, base, additive, moved: false };
+
+    const onMove = (ev) => {
+      if (!marquee) return;
+      const p = docPoint(ev);
+      const x = Math.min(start[0], p[0]);
+      const y = Math.min(start[1], p[1]);
+      const w = Math.abs(p[0] - start[0]);
+      const h = Math.abs(p[1] - start[1]);
+      if (w > 2 || h > 2) marquee.moved = true;
+      rect.setAttribute("x", x);
+      rect.setAttribute("y", y);
+      rect.setAttribute("width", w);
+      rect.setAttribute("height", h);
+    };
+
+    const finish = (ev, cancelled) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      const m = marquee;
+      marquee = null;
+      if (!m) return;
+      m.rect.remove();
+      if (cancelled || !m.moved) {
+        // 没拖动 = 普通点空白：清空选择（加了修饰键就别清，避免误抹已选的）
+        if (!cancelled && !m.additive) selectBox(null);
+        return;
+      }
+      const p = docPoint(ev);
+      const x1 = Math.min(m.start[0], p[0]);
+      const y1 = Math.min(m.start[1], p[1]);
+      const x2 = Math.max(m.start[0], p[0]);
+      const y2 = Math.max(m.start[1], p[1]);
+      const hit = S.doc.boxes
+        .filter((b) => {
+          const bb = boxBBox(b);
+          return bb[0] <= x2 && bb[2] >= x1 && bb[1] <= y2 && bb[3] >= y1;
+        })
+        .map((b) => b.id);
+      const ids = m.additive ? Array.from(new Set([...m.base, ...hit])) : hit;
+      setSelection(ids);
+      if (ids.length > 1) toast(`已框选 ${ids.length} 个文本框，按 D 删除`);
+      else if (ids.length === 1) toast("已选中 1 个文本框（按住左键拖可多选）");
+    };
+
+    const onUp = (ev) => finish(ev, false);
+    const onCancel = (ev) => finish(ev, true);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
   });
 
   if (typeof ResizeObserver !== "undefined") {
@@ -1693,6 +1834,43 @@ function setupViewportInteractions() {
       if (S.doc && S.zoomMode === "fit") applyCanvasZoom();
     }).observe(wrap);
   }
+}
+
+/* ------------------------------------------------------------------ 批量操作 */
+
+// 删除所有选中的框。单框删除是它的特例（选中集合里只有一个）。
+async function deleteSelectedBoxes() {
+  if (!S.doc || !S.selSet.size) return;
+  const ids = Array.from(S.selSet);
+  const ok = await uiConfirm({
+    title: ids.length > 1 ? `删除 ${ids.length} 个文本框` : "删除文本框",
+    message: ids.length > 1
+      ? `确定删除这 ${ids.length} 个文本框吗（#${ids.join(" #")}）？删除后可通过「重新识别」恢复。`
+      : `确定删除 #${ids[0]} 文本框吗？删除后可通过「重新识别」恢复。`,
+    confirmText: "确认删除",
+    danger: true,
+  });
+  if (!ok) return;
+  S.doc.boxes = S.doc.boxes.filter((b) => !S.selSet.has(b.id));
+  S.selSet.clear();
+  S.sel = null;
+  // 只存 JSON 不够：磁盘上那张成图里，「已经删掉的字」还在，
+  // 批量导出会拿到过期图片。走一次渲染让图跟上数据。
+  await renderCurrent({ silent: true });
+  drawOverlay();
+  showInspector();
+  toast(ids.length > 1 ? `已删除 ${ids.length} 个文本框，成图已更新` : "已删除文本框，成图已更新", "done");
+}
+
+async function setSelectedEnabled(on) {
+  const picked = selectedBoxes();
+  if (!picked.length) return;
+  picked.forEach((b) => { b.enabled = on; });
+  drawOverlay();
+  await saveDoc();
+  renderOverview();
+  scheduleAutoRender(300);
+  toast(`已${on ? "启用" : "跳过"} ${picked.length} 个文本框`, "done");
 }
 
 /* ------------------------------------------------------------------ 设置 */
@@ -2419,11 +2597,7 @@ function bind() {
   };
 
   // 右栏编辑器导航
-  $("btnBackList").onclick = () => {
-    S.sel = null;
-    drawOverlay();
-    showInspector();
-  };
+  $("btnBackList").onclick = () => selectBox(null);
   $("btnPrevBox").onclick = () => stepBox(-1);
   $("btnNextBox").onclick = () => stepBox(1);
 
@@ -2617,24 +2791,13 @@ function bind() {
     btn.disabled = !($("fSrc").value || "").trim();
   });
 
-  $("btnDelete").onclick = async () => {
-    if (S.sel == null) return;
-    const ok = await uiConfirm({
-      title: "删除文本框",
-      message: `确定删除 #${S.sel} 文本框吗？删除后可通过「重新识别」恢复。`,
-      confirmText: "确认删除",
-      danger: true,
-    });
-    if (!ok) return;
-    S.doc.boxes = S.doc.boxes.filter((b) => b.id !== S.sel);
-    S.sel = null;
-    // 只存 JSON 不够：磁盘上那张成图里，「已经删掉的字」还在，
-    // 批量导出会拿到过期图片。走一次渲染让图跟上数据。
-    await renderCurrent({ silent: true });
-    drawOverlay();
-    showInspector();
-    toast("已删除文本框，成图已更新", "done");
-  };
+  $("btnDelete").onclick = () => deleteSelectedBoxes();
+
+  // 批量操作条（框选多个框时出现）
+  $("btnMultiDelete").onclick = () => deleteSelectedBoxes();
+  $("btnMultiClear").onclick = () => selectBox(null);
+  $("btnMultiEnable").onclick = () => setSelectedEnabled(true);
+  $("btnMultiDisable").onclick = () => setSelectedEnabled(false);
 
   $("pageImg").addEventListener("load", () => {
     const img = $("pageImg");
@@ -2710,6 +2873,11 @@ function bind() {
       e.preventDefault();
       $("fEnabled").checked = !$("fEnabled").checked;
       applyEditor();
+    } else if (k === "d") {
+      // D = 删除选中框（框选后一次删掉一整批）
+      if (!S.doc || !S.selSet.size) return;
+      e.preventDefault();
+      deleteSelectedBoxes();
     } else if (k === "t") {
       if (!S.doc || S.sel == null) return;
       e.preventDefault();

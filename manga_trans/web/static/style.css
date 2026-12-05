@@ -1082,6 +1082,17 @@ kbd {
   stroke-width: 2.8;
 }
 
+/* 左键拖出来的选框。stroke-dasharray 配 non-scaling-stroke，
+   放大到 400% 时虚线也不会变成一串粗码点。 */
+.canvas svg .marquee {
+  fill: rgba(245, 158, 11, 0.10);
+  stroke: #f59e0b;
+  stroke-width: 1.5;
+  stroke-dasharray: 5 4;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
 .canvas svg .poly.off {
   fill: transparent;
   stroke: #71717a;
@@ -1374,6 +1385,28 @@ kbd {
   margin-top: 10px;
 }
 
+/* 框选后出现的批量操作条 */
+.multi-sel {
+  border: 1px solid #f59e0b;
+  border-radius: 10px;
+  padding: 10px 11px;
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.multi-sel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #f59e0b;
+}
+
+.multi-sel .overview-actions {
+  margin-top: 8px;
+}
+
 .section-head {
   display: flex;
   align-items: center;
@@ -1409,6 +1442,12 @@ kbd {
 
 .box-card.disabled {
   opacity: 0.6;
+}
+
+/* 已选中的框（框选 / Ctrl 点选之后）在列表里也要看得出来 */
+.box-card.on {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.09);
 }
 
 .box-card-id {
