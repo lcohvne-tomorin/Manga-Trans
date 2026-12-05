@@ -1490,6 +1490,9 @@ async function runFromPage(pageName, action) {
       confirmText: "开始翻译",
     });
     if (!ok) return;
+  } else if (action === "render") {
+    mode = "render";
+    force = false;
   } else {
     return;
   }
@@ -1501,6 +1504,8 @@ async function runFromPage(pageName, action) {
       openDir(S.dir, keep);
       if (action === "ocr") {
         toast(`已从第 ${idx + 1} 页起重跑文字识别（共 ${pages.length} 页，原有气泡框和位置没动）`, "info");
+      } else if (action === "render") {
+        toast(`已从第 ${idx + 1} 页起重新渲染（共 ${pages.length} 页）`, "done");
       }
     });
   } catch (e) {

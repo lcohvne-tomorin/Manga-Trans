@@ -2195,6 +2195,7 @@ class TestPageContextMenuAndPartialRun(unittest.TestCase):
             ('data-ctx-action="detect"', "从本页开始识别"),
             ('data-ctx-action="ocr"', "从本页开始识别文字"),
             ('data-ctx-action="translate"', "从本页开始翻译"),
+            ('data-ctx-action="render"', "从本页开始重新渲染"),
         ):
             self.assertIn(action, html)
             self.assertIn(label, html)
@@ -2244,6 +2245,7 @@ class TestPageContextMenuAndPartialRun(unittest.TestCase):
             real_detect = pl.detect_only
             real_ocr = pl.ocr_and_save
             real_translate = pl.translate_docs
+            real_render = pl.render_doc
             real_load_cfg = web.cfg_mod.load_config
             old_workers = os.environ.get("MT_DETECT_WORKERS")
             os.environ["MT_DETECT_WORKERS"] = "1"
@@ -2251,6 +2253,7 @@ class TestPageContextMenuAndPartialRun(unittest.TestCase):
             detect_calls = []
             ocr_calls = []
             tr_calls = []
+            render_calls = []
 
             def fake_detect(src_dir, name, cfg, force_detect=False):
                 detect_calls.append((name, force_detect))
@@ -2266,9 +2269,14 @@ class TestPageContextMenuAndPartialRun(unittest.TestCase):
                 tr_calls.append([d.page for d in docs])
                 return docs, [], []
 
+            def fake_render(src_dir, doc, cfg, use_cache=True):
+                render_calls.append(doc.page)
+                return store.output_path(src_dir, doc.page)
+
             pl.detect_only = fake_detect
             pl.ocr_and_save = fake_ocr
             pl.translate_docs = fake_translate
+            pl.render_doc = fake_render
             web.cfg_mod.load_config = lambda: json.loads(json.dumps(cfg_mod.DEFAULTS))
 
             try:
@@ -2297,6 +2305,14 @@ class TestPageContextMenuAndPartialRun(unittest.TestCase):
                 web._run_job(web.RunReq(dir=str(src), pages=["02.jpg", "03.jpg"], mode="translate", force=False))
                 self.assertEqual(tr_calls, [["02.jpg", "03.jpg"]])
 
+                # 4) 从本页开始重新渲染（mode="render"）
+                web.JOB.update(running=True, cancelled=False, stage="", done=0, total=0,
+                               message="", error="", log=[], warnings=[], failed=0)
+                web._STOP.clear()
+                web._run_job(web.RunReq(dir=str(src), pages=["02.jpg", "03.jpg"], mode="render", force=False))
+                self.assertEqual(sorted(render_calls), ["02.jpg", "03.jpg"])
+                self.assertFalse(store.output_exists(src, "01.jpg"))
+
                 # 第一页完全不被触碰
                 p1 = store.load_page(src, "01.jpg")
                 self.assertIsNotNone(p1)
@@ -2305,6 +2321,7 @@ class TestPageContextMenuAndPartialRun(unittest.TestCase):
                 pl.detect_only = real_detect
                 pl.ocr_and_save = real_ocr
                 pl.translate_docs = real_translate
+                pl.render_doc = real_render
                 web.cfg_mod.load_config = real_load_cfg
                 web._STOP.clear()
                 if old_workers is None:
