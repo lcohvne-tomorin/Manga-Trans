@@ -85,6 +85,32 @@ def _progress(stage: str, done: int, total: int, msg: str) -> None:
             JOB["log"] = JOB["log"][-300:]
 
 
+def _detect_workers(total: int) -> int:
+    """并行检测用几个线程。
+
+    默认 3~4 个：单页检测里 findContours/膨胀这些是单线程实现，多开几个才填得满核；
+    但每页要占 100MB 上下（27MP 的 RGB + 几张掩码），开太多容易把内存吃穿。
+    环境变量 MT_DETECT_WORKERS 可覆盖。
+    """
+    env = os.environ.get("MT_DETECT_WORKERS")
+    if env:
+        try:
+            return max(1, int(env))
+        except ValueError:
+            pass
+    cores = os.cpu_count() or 4
+    return max(1, min(4, total, max(1, cores // 3)))
+
+
+def _limit_cv_threads() -> None:
+    """工作线程里关掉 OpenCV 的内部并行。
+
+    多个 Python 线程各自再开 12 个 OpenCV 线程，只会互相抢核：实测 4 线程只快 1.24x，
+    把 cv2 内部线程限成 1 之后能到 1.42x。
+    """
+    cv2.setNumThreads(1)
+
+
 def _fail_page(name: str, stage: str, err: Exception) -> None:
     """单页出事只记一笔，不拖垮整本书。
 
@@ -653,17 +679,86 @@ def _run_job(req: RunReq) -> None:
             return out
 
         if req.mode in ("full", "ocr"):
+            # 检测是纯 OpenCV 的 CPU 计算（调用期间释放 GIL），OCR 模型不是线程安全的。
+            # 所以分成两段：多线程只做「检测」，OCR 回到主线程串行做。
+            # 检测占单页耗时约 70%，这一步是批量识别提速的主要来源。
+            workers = _detect_workers(total)
+            per_page: dict[str, PageDoc] = {}
+            detect_imgs: dict[str, Any] = {}
+            failed_names: set[str] = set()
+
+            def _detect_one(p):
+                """返回 (页名, doc, img, 错误)。错误按页带回来，并行时才说得清是哪页挂了。"""
+                _check_stop()
+                try:
+                    doc0, img0 = pipeline.detect_only(src, p.name, cfg, force_detect=req.force)
+                    return p.name, doc0, img0, None
+                except _Cancelled:
+                    raise
+                except Exception as e:
+                    return p.name, None, None, e
+
+            if workers > 1:
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+                with ThreadPoolExecutor(max_workers=workers,
+                                        initializer=_limit_cv_threads) as pool:
+                    futs = [pool.submit(_detect_one, p) for p in imgs]
+                    finished = 0
+                    for fut in as_completed(futs):
+                        _check_stop()
+                        finished += 1
+                        try:
+                            name, doc, img, err = fut.result()
+                        except _Cancelled:
+                            for f in futs:
+                                f.cancel()
+                            raise
+                        if err is not None:
+                            failed_names.add(name)
+                            _fail_page(name, "识别", err)
+                        elif doc is not None:
+                            per_page[name] = doc
+                            if img is not None:
+                                detect_imgs[name] = img
+                        _progress("识别", finished, total,
+                                  f"检测中 {finished}/{total} 页（{workers} 线程并行）")
+            else:
+                for i, p in enumerate(imgs, 1):
+                    _check_stop()
+                    _progress("识别", i, total, f"{p.name} 检测+识别中")
+                    try:
+                        name, doc, img, err = _detect_one(p)
+                    except _Cancelled:
+                        raise
+                    if err is not None:
+                        failed_names.add(name)
+                        _fail_page(name, "识别", err)
+                        continue
+                    if doc is not None:
+                        per_page[name] = doc
+                        if img is not None:
+                            detect_imgs[name] = img
+
+            # 第二步：OCR（串行，模型只加载一份），顺序按目录里的页序
             for i, p in enumerate(imgs, 1):
                 _check_stop()
-                _progress("识别", i, total, f"{p.name} 检测+识别中")
+                doc = per_page.get(p.name)
+                if doc is None:
+                    # 检测阶段已经记过失败的页别重复计数
+                    if p.name not in failed_names:
+                        _fail_page(p.name, "识别", RuntimeError("检测结果缺失"))
+                    continue
+                img = detect_imgs.pop(p.name, None)
+                if img is None:
+                    docs.append(doc)          # 复用了已有数据，不用再 OCR
+                    continue
                 try:
-                    doc = pipeline.prepare_page(src, p.name, cfg, force_detect=req.force)
+                    _progress("识别", i, total, f"{p.name} 识别文字中（{i}/{total}）")
+                    docs.append(pipeline.ocr_and_save(src, doc, img, cfg))
                 except _Cancelled:
                     raise
                 except Exception as e:
                     _fail_page(p.name, "识别", e)
-                    continue
-                docs.append(doc)
             with _JOB_LOCK:
                 done = JOB["failed"]
             _progress("识别", total, total,

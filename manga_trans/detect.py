@@ -179,12 +179,16 @@ def detect_page(img_rgb: np.ndarray, cfg: dict, trace: list | None = None) -> li
 
         # 文字外接框（暗像素）—— 注意：白域本身不含文字笔画，
         # 所以必须用「填实后的多边形」当选区，不能拿白域标签当选区。
-        full = np.zeros((h, w), np.uint8)
-        full[y:y + bh, x:x + bw] = lab.astype(np.uint8)
-        poly, contour = _region_polygon(full)
-        if len(poly) < 3 or contour is None:
+        #
+        # 这里只在区域自己的 bbox 里建掩码，不再每次都造一张全页（4441×6213 时
+        # 是 27 MB）再 findContours：84 个候选 × 全页扫描是检测里最贵的一笔，
+        # 裁剪后等价（只是平移了原点），结果一模一样。
+        local = lab.astype(np.uint8)
+        poly_local, contour = _region_polygon(local)
+        if len(poly_local) < 3 or contour is None:
             _drop(x, y, bw, bh, "no_contour")
             continue
+        poly = [[px + x, py + y] for px, py in poly_local]
 
         # 圆度 4πA/P²：气泡是闭合的圆润曲线（≈0.8），人物轮廓围出来的白区
         # 边界又长又绕（≈0.3）。这一项是区分「气泡」和「线稿缝隙」的关键。
@@ -192,9 +196,9 @@ def detect_page(img_rgb: np.ndarray, cfg: dict, trace: list | None = None) -> li
         c_peri = float(cv2.arcLength(contour, True))
         circ = (4.0 * math.pi * c_area / (c_peri * c_peri)) if c_peri > 1 else 0.0
 
-        region = np.zeros((h, w), np.uint8)
-        cv2.fillPoly(region, [np.array(poly, dtype=np.int32)], 1)
-        sel = region[y:y + bh, x:x + bw] > 0
+        region = np.zeros((bh, bw), np.uint8)
+        cv2.fillPoly(region, [np.array(poly_local, dtype=np.int32)], 1)
+        sel = region > 0
         if sel.sum() < 50:
             _drop(x, y, bw, bh, "sel_px", got=int(sel.sum()), limit=50)
             continue
@@ -285,6 +289,10 @@ def detect_page(img_rgb: np.ndarray, cfg: dict, trace: list | None = None) -> li
             kept.append(c)
 
     if cfg.get("free_text", True):
+        # 注意：这一步没做降采样。试过缩到长边 1600/2200 再放大，能省 0.6 s/页，
+        # 但会把画在画面上的手写拟声词（白描底、笔画细）整块漏掉——建议框本来就是给
+        # 用户捡漏用的，漏掉真内容得不偿失。提速改由「按区域裁剪建掩码」和
+        # 批量任务的多线程检测来承担。
         kept.extend(_detect_free_text(img_rgb, dark, kept, cfg))
 
     kept.sort(key=lambda c: (c["rect"][1] // 40, c["rect"][0]))

@@ -1006,32 +1006,92 @@ class JobPageIsolationTest(unittest.TestCase):
                 Image.new("RGB", (40, 40), "white").save(src / n)
 
             calls = []
-            real_prepare = pl.prepare_page
+            real_detect = pl.detect_only
+            real_ocr = pl.ocr_and_save
 
-            def fake_prepare(src_dir, name, cfg, force_detect=False):
+            def fake_detect(src_dir, name, cfg, force_detect=False):
                 calls.append(name)
                 if name == "02.png":
                     raise OSError("图片被截断")
-                return PageDoc(page=name, width=40, height=40, boxes=[])
+                return PageDoc(page=name, width=40, height=40, boxes=[]), None
+
+            def fake_ocr(src_dir, doc, img, cfg):
+                return doc
 
             real_load_cfg = web.cfg_mod.load_config
-            pl.prepare_page = fake_prepare
+            pl.detect_only = fake_detect
+            pl.ocr_and_save = fake_ocr
             web.cfg_mod.load_config = lambda: json.loads(json.dumps(cfg_mod.DEFAULTS))
+            old_workers = os.environ.get("MT_DETECT_WORKERS")
+            os.environ["MT_DETECT_WORKERS"] = "1"   # 串行路径：页序可断言
             try:
                 web.JOB.update(running=True, cancelled=False, stage="", done=0, total=0,
                                message="", error="", log=[], warnings=[], failed=0)
                 web._STOP.clear()
                 web._run_job(web.RunReq(dir=str(src), mode="ocr"))
             finally:
-                pl.prepare_page = real_prepare
+                pl.detect_only = real_detect
+                pl.ocr_and_save = real_ocr
                 web.cfg_mod.load_config = real_load_cfg
                 web._STOP.clear()
+                if old_workers is None:
+                    os.environ.pop("MT_DETECT_WORKERS", None)
+                else:
+                    os.environ["MT_DETECT_WORKERS"] = old_workers
 
             self.assertEqual(calls, ["01.png", "02.png", "03.png"], "坏页之后的页必须继续处理")
             self.assertEqual(web.JOB["failed"], 1)
             self.assertFalse(web.JOB["running"])
             self.assertIn("02.png", " ".join(web.JOB["warnings"]))
             self.assertIn("1 页失败", web.JOB["message"])
+
+    def test_parallel_detection_keeps_all_pages(self):
+        """多线程检测（默认并行）时，坏页照样只算自己失败，其它页全都要跑完。"""
+        from PIL import Image
+
+        from manga_trans import pipeline as pl
+        from manga_trans.web import app as web
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            for n in ("01.png", "02.png", "03.png", "04.png"):
+                Image.new("RGB", (40, 40), "white").save(src / n)
+
+            calls = []
+            real_detect = pl.detect_only
+            real_ocr = pl.ocr_and_save
+
+            def fake_detect(src_dir, name, cfg, force_detect=False):
+                calls.append(name)
+                if name == "02.png":
+                    raise OSError("图片被截断")
+                return PageDoc(page=name, width=40, height=40, boxes=[]), None
+
+            real_load_cfg = web.cfg_mod.load_config
+            pl.detect_only = fake_detect
+            pl.ocr_and_save = lambda src_dir, doc, img, cfg: doc
+            web.cfg_mod.load_config = lambda: json.loads(json.dumps(cfg_mod.DEFAULTS))
+            old_workers = os.environ.get("MT_DETECT_WORKERS")
+            os.environ["MT_DETECT_WORKERS"] = "4"
+            try:
+                web.JOB.update(running=True, cancelled=False, stage="", done=0, total=0,
+                               message="", error="", log=[], warnings=[], failed=0)
+                web._STOP.clear()
+                web._run_job(web.RunReq(dir=str(src), mode="ocr"))
+            finally:
+                pl.detect_only = real_detect
+                pl.ocr_and_save = real_ocr
+                web.cfg_mod.load_config = real_load_cfg
+                web._STOP.clear()
+                if old_workers is None:
+                    os.environ.pop("MT_DETECT_WORKERS", None)
+                else:
+                    os.environ["MT_DETECT_WORKERS"] = old_workers
+
+            self.assertEqual(sorted(calls), ["01.png", "02.png", "03.png", "04.png"])
+            self.assertEqual(web.JOB["failed"], 1)
+            self.assertIn("02.png", " ".join(web.JOB["warnings"]))
 
 
 class GlossaryStoreTest(unittest.TestCase):
