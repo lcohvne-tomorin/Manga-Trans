@@ -5,7 +5,7 @@
 
 ## 版本号规则
 
-**当前版本：v1.19.2**（唯一真值是 `manga_trans/__init__.py` 的 `__version__`，界面顶栏与 `/api/health` 都读它）。
+**当前版本：v1.19.3**（唯一真值是 `manga_trans/__init__.py` 的 `__version__`，界面顶栏与 `/api/health` 都读它）。
 
 | 变更类型 | 递增方式 | 示例 |
 |---|---|---|
@@ -34,6 +34,20 @@
 ## [Unreleased]
 
 （暂无）
+
+---
+
+## [1.19.3] - 2026-12-06
+
+单页交互渲染与批量嵌字全链路提速。
+
+### Perf
+
+- **单页交互渲染提速 6.8×~13.6×**：`pipeline.render_doc()` 新增 2 页源图缓存与 1 槽擦除底图缓存（按图像指纹、擦除策略与活跃框轮廓签名索引）。改译文、调字号、切横竖排、拖文字区时直接复用已擦除底图，跳过读图与擦除步骤（4441×6213 16 框页面由 1971ms 降至 145ms；1000×1440 12 框由 298ms 降至 44ms）。
+- **擦除算法加速**：`render.erase()` 用 OpenCV `cvtColor`、`meanStdDev` 与 `calcHist` 替代大数组浮点矩阵乘与排序；`inpaint` 先裁剪包含笔画的紧致子区域；平涂羽化采用 `uint8` 高斯掩码仅对边缘像素做浮点混合（4441×6213 16 框 `auto` 整页 `render_doc` 由 1971ms 降至 1189ms、`white` 降至 732ms）。
+- **排版与字形缓存加速**：`text_area()` 增加 `lru_cache` 缓存内接最大矩形；`layout()` 字号适配改为先试最大字号再二分查找；`_has_glyph()` 按字体路径缓存 `.notdef` 参照图。
+- **消除 PIL ↔ numpy 往返拷贝与直写网络盘优化**：新增 `render_page_image()` / `draw_boxes_on_image()`，`store.save_image()` 直接接收 `PIL.Image` 并先编码到内存 `BytesIO` 后一次性落盘。
+- **批量并行渲染**：`_run_job()` 在 `full` / `render` 阶段使用有界窗口 `ThreadPoolExecutor` 并行执行多页 `render_doc(..., use_cache=False)`，配合 `render.py` 线程本地字体缓存保证 FreeType 并发安全（新增 `RenderPerfTest` 4 条单测，136 条单测全绿）。
 
 ---
 

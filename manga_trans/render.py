@@ -9,7 +9,9 @@
 """
 from __future__ import annotations
 
+import functools
 import re
+import threading
 import unicodedata
 
 import cv2
@@ -92,18 +94,28 @@ def _is_symbol(ch: str) -> bool:
     """
     return unicodedata.category(ch) in ("So", "Sm", "Sk", "Sc", "No")
 
-_FONT_CACHE: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
+_TLS = threading.local()
+
+
+def _tls_dict(name: str) -> dict:
+    """线程本地字典缓存：FreeTypeFont 实例不可跨线程共享，按线程隔离即可安全并行渲染。"""
+    d = getattr(_TLS, name, None)
+    if d is None:
+        d = {}
+        setattr(_TLS, name, d)
+    return d
 
 
 def get_font(path: str, size: int) -> ImageFont.FreeTypeFont:
+    cache = _tls_dict("font_cache")
     key = (path, size)
-    f = _FONT_CACHE.get(key)
+    f = cache.get(key)
     if f is None:
         try:
             f = ImageFont.truetype(path, size)
         except Exception:
             f = ImageFont.truetype(path, size, index=0)
-        _FONT_CACHE[key] = f
+        cache[key] = f
     return f
 
 
@@ -119,10 +131,8 @@ def get_font(path: str, size: int) -> ImageFont.FreeTypeFont:
 # 第 16 平面私用区，正常字体都不会给它字形，拿来当 .notdef 的参照
 _NOTDEF_CHAR = "\U0010FFFD"
 _PROBE_SIZE = 48
-_PROBE_FONTS: dict[str, ImageFont.FreeTypeFont | None] = {}
 _MISSING_CACHE: dict[tuple[str, str], bool] = {}
-_FALLBACK_FONTS: dict[int, list[ImageFont.FreeTypeFont]] = {}
-_CHAR_FONT_CACHE: dict[tuple[str, int, str], ImageFont.FreeTypeFont] = {}
+_NOTDEF_CACHE: dict[str, bytes] = {}
 
 
 def _ink_bytes(font: ImageFont.FreeTypeFont, ch: str) -> bytes:
@@ -133,12 +143,13 @@ def _ink_bytes(font: ImageFont.FreeTypeFont, ch: str) -> bytes:
 
 
 def _probe_font(path: str) -> ImageFont.FreeTypeFont | None:
-    if path not in _PROBE_FONTS:
+    probes = _tls_dict("probe_fonts")
+    if path not in probes:
         try:
-            _PROBE_FONTS[path] = ImageFont.truetype(path, _PROBE_SIZE)
+            probes[path] = ImageFont.truetype(path, _PROBE_SIZE)
         except Exception:
-            _PROBE_FONTS[path] = None   # 例如只带位图字号的彩色 emoji 字体
-    return _PROBE_FONTS[path]
+            probes[path] = None   # 例如只带位图字号的彩色 emoji 字体
+    return probes[path]
 
 
 def _has_glyph(font: ImageFont.FreeTypeFont, ch: str) -> bool:
@@ -148,13 +159,19 @@ def _has_glyph(font: ImageFont.FreeTypeFont, ch: str) -> bool:
     got = _MISSING_CACHE.get(key)
     if got is None:
         probe = _probe_font(path) or font
-        got = _ink_bytes(probe, ch) != _ink_bytes(probe, _NOTDEF_CHAR)
+        nd_key = f"{path}:{probe.size}"
+        notdef = _NOTDEF_CACHE.get(nd_key)
+        if notdef is None:
+            notdef = _ink_bytes(probe, _NOTDEF_CHAR)
+            _NOTDEF_CACHE[nd_key] = notdef
+        got = _ink_bytes(probe, ch) != notdef
         _MISSING_CACHE[key] = got
     return got
 
 
 def _fallback_fonts(size: int) -> list[ImageFont.FreeTypeFont]:
-    got = _FALLBACK_FONTS.get(size)
+    fb_map = _tls_dict("fallback_fonts")
+    got = fb_map.get(size)
     if got is None:
         got = []
         for path in fallback_font_paths():
@@ -162,7 +179,7 @@ def _fallback_fonts(size: int) -> list[ImageFont.FreeTypeFont]:
                 got.append(ImageFont.truetype(path, size))
             except Exception:
                 continue    # 这个字号加载不了就跳过，别为它拖垮整页
-        _FALLBACK_FONTS[size] = got
+        fb_map[size] = got
     return got
 
 
@@ -170,17 +187,18 @@ def _font_for(font: ImageFont.FreeTypeFont, ch: str) -> ImageFont.FreeTypeFont:
     """这个字该用哪份字体画：主字体有字形就用它，否则沿回退链找。"""
     if _has_glyph(font, ch):
         return font
+    char_cache = _tls_dict("char_font_cache")
     key = (getattr(font, "path", ""), font.size, ch)
-    got = _CHAR_FONT_CACHE.get(key)
+    got = char_cache.get(key)
     if got is not None:
         return got
     for fb in _fallback_fonts(font.size):
         if getattr(fb, "path", "") == getattr(font, "path", ""):
             continue
         if _has_glyph(fb, ch):
-            _CHAR_FONT_CACHE[key] = fb
+            char_cache[key] = fb
             return fb
-    _CHAR_FONT_CACHE[key] = font   # 谁都没有，仍用主字体（豆腐块至少能看出漏了字）
+    char_cache[key] = font   # 谁都没有，仍用主字体（豆腐块至少能看出漏了字）
     return font
 
 
@@ -301,13 +319,9 @@ def _largest_rect_in_mask(mask: np.ndarray) -> tuple[int, int, int, int]:
     return bx * step, by * step, bw * step, bh * step
 
 
-def text_area(polygon: list[list[int]], inset: float) -> tuple[int, int, int, int]:
-    """在轮廓内取一块用于排版的矩形（相对原图坐标）。
-
-    取「内接最大矩形」而不是内接正方形：又高又窄的气泡如果套正方形，
-    只剩几十像素见方，中文会被硬拆成 2×2 两列。
-    """
-    pts = np.array(polygon, dtype=np.int32)
+@functools.lru_cache(maxsize=2048)
+def _text_area_cached(poly_key: tuple[tuple[int, int], ...], inset_q: float) -> tuple[int, int, int, int]:
+    pts = np.array(poly_key, dtype=np.int32)
     x, y, w, h = cv2.boundingRect(pts)
     if w < 4 or h < 4:
         return x, y, max(8, w), max(8, h)
@@ -320,10 +334,22 @@ def text_area(polygon: list[list[int]], inset: float) -> tuple[int, int, int, in
         rx, ry, rw, rh = 0, 0, w, h
 
     # 再按 inset 收一圈留白，但至少保留可读的尺寸
-    ix, iy = int(rw * inset), int(rh * inset)
+    ix, iy = int(rw * inset_q), int(rh * inset_q)
     nx, ny = x + rx + ix, y + ry + iy
     nw, nh = rw - ix * 2, rh - iy * 2
     return int(nx), int(ny), max(8, int(nw)), max(8, int(nh))
+
+
+def text_area(polygon: list[list[int]], inset: float) -> tuple[int, int, int, int]:
+    """在轮廓内取一块用于排版的矩形（相对原图坐标）。
+
+    取「内接最大矩形」而不是内接正方形：又高又窄的气泡如果套正方形，
+    只剩几十像素见方，中文会被硬拆成 2×2 两列。
+    """
+    if not polygon:
+        return 0, 0, 8, 8
+    poly_key = tuple((int(p[0]), int(p[1])) for p in polygon)
+    return _text_area_cached(poly_key, round(float(inset), 4))
 
 
 def area_for(style: Style, polygon: list[list[int]], cfg: dict) -> tuple[int, int, int, int]:
@@ -383,27 +409,62 @@ def layout(text: str, polygon: list[list[int]], style: Style, cfg: dict) -> dict
         # 横排能到 44，差 4 倍）。而对正常竖长的气泡，卡住字号的是 max_size，
         # 「每列 4 字」根本不起作用——它只在扁框里生效，而且只帮倒忙。
         min_col_chars = min(2, len(text.replace("\n", "")) or 1)
-        for size in range(max_size, min_size - 1, -1):
-            font = get_font(font_path, size)
-            gap = size * ls
+
+        def _try_v(sz: int) -> dict | None:
+            font = get_font(font_path, sz)
+            gap = sz * ls
             if int(ah // gap) < min_col_chars:
-                continue
+                return None
             cols = wrap_vertical(text, font, ah, gap)
             total_w = len(cols) * gap
             if total_w <= aw and all(len(c) * gap <= ah * 1.02 for c in cols):
-                return {"font": font, "size": size, "cols": cols, "area": (ax, ay, aw, ah), "gap": gap}
+                return {"font": font, "size": sz, "cols": cols, "area": (ax, ay, aw, ah), "gap": gap}
+            return None
+
+        hit = _try_v(max_size)
+        if hit is not None:
+            return hit
+        best_v: dict | None = None
+        lo, hi = min_size, max_size - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            res = _try_v(mid)
+            if res is not None:
+                best_v = res
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best_v is not None:
+            return best_v
         font = get_font(font_path, min_size)
         gap = min_size * ls
         return {"font": font, "size": min_size, "cols": wrap_vertical(text, font, ah, gap),
                 "area": (ax, ay, aw, ah), "gap": gap}
 
-    for size in range(max_size, min_size - 1, -1):
-        font = get_font(font_path, size)
+    def _try_h(sz: int) -> dict | None:
+        font = get_font(font_path, sz)
         lines = wrap_horizontal(text, font, aw)
-        total_h = len(lines) * size * ls
+        total_h = len(lines) * sz * ls
         widest = max((_char_len(font, ln) for ln in lines), default=0)
         if total_h <= ah and widest <= aw * 1.02:
-            return {"font": font, "size": size, "lines": lines, "area": (ax, ay, aw, ah), "gap": size * ls}
+            return {"font": font, "size": sz, "lines": lines, "area": (ax, ay, aw, ah), "gap": sz * ls}
+        return None
+
+    hit = _try_h(max_size)
+    if hit is not None:
+        return hit
+    best_h: dict | None = None
+    lo, hi = min_size, max_size - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        res = _try_h(mid)
+        if res is not None:
+            best_h = res
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best_h is not None:
+        return best_h
     font = get_font(font_path, min_size)
     lines = wrap_horizontal(text, font, aw)
     return {"font": font, "size": min_size, "lines": lines, "area": (ax, ay, aw, ah), "gap": min_size * ls}
@@ -419,9 +480,6 @@ def _char_len(font: ImageFont.FreeTypeFont, s: str) -> float:
 
 # ---------------------------------------------------------------- 绘制
 
-_TILE_CACHE: dict[tuple[str, int, str], Image.Image | None] = {}
-
-
 def _glyph_tile(font: ImageFont.FreeTypeFont, ch: str) -> Image.Image | None:
     """单字按**真实墨迹**裁成小图（L 模式，带缓存）。
 
@@ -429,9 +487,10 @@ def _glyph_tile(font: ImageFont.FreeTypeFont, ch: str) -> Image.Image | None:
     在框里偏在一边（「（」墨迹只有 10px 宽，框却报 40px），拿它算居中会把墨迹
     甩出半格。所以这里先真画一次，再按像素裁。
     """
+    tile_cache = _tls_dict("tile_cache")
     key = (getattr(font, "path", ""), font.size, ch)
-    if key in _TILE_CACHE:
-        return _TILE_CACHE[key]
+    if key in tile_cache:
+        return tile_cache[key]
     n = int(font.size * 1.6) + 8
     canvas = Image.new("L", (n, n), 0)
     ImageDraw.Draw(canvas).text((n / 2, n / 2), ch, font=font, fill=255, anchor="mm")
@@ -439,7 +498,7 @@ def _glyph_tile(font: ImageFont.FreeTypeFont, ch: str) -> Image.Image | None:
     tile = canvas.crop(box) if box else None
     # 超大字号下不缓存，免得一张整页图把几百张巨图留在内存里
     if tile is None or tile.width * tile.height <= 65536:
-        _TILE_CACHE[key] = tile
+        tile_cache[key] = tile
     return tile
 
 
@@ -629,53 +688,79 @@ def erase(img_rgb: np.ndarray, box: TextBox, cfg: dict) -> None:
     cv2.fillPoly(mask, [pts - np.array([x0, y0], dtype=np.int32)], 255)
     # 收一点边，别蹭坏气泡轮廓
     mask = cv2.erode(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-    if mask.sum() == 0:
+    if not mask.any():
         return
 
     mode = cfg["render"].get("bg_mode", "auto")
-    sel = mask > 0
-    pix = roi[sel].astype(np.float32)
-    luma = (pix @ np.array([0.299, 0.587, 0.114])).astype(np.float32)
+    need_inpaint = mode == "inpaint"
+    gray = None
+    hist = None
 
-    if mode == "white":
-        bg = np.array([255, 255, 255], np.float32)
-    elif box.bg:
-        bg = np.array(box.bg, np.float32)
-    else:
-        # 取偏亮的那些像素的中位数当底色（排除文字笔画）
-        thr = np.percentile(luma, 65)
-        bright = pix[luma >= thr]
-        bg = np.median(bright, axis=0) if len(bright) else np.array([255, 255, 255], np.float32)
-
-    uniform = float(luma.std()) < 12.0 and float(np.percentile(luma, 65)) > 210
-
-    if mode == "inpaint" or (mode == "auto" and not uniform and not box.bg):
-        # 有纹理 → 只补笔画
+    if mode == "auto" and not box.bg:
         gray = cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY)
-        stroke = ((gray < 150) & sel).astype(np.uint8) * 255
+        _, std = cv2.meanStdDev(gray, mask=mask)
+        if float(std[0, 0]) < 12.0:
+            hist = cv2.calcHist([gray], [0], mask, [256], [0, 256]).ravel()
+            p65 = int(np.searchsorted(np.cumsum(hist), hist.sum() * 0.65))
+            uniform = p65 > 210
+        else:
+            uniform = False
+        need_inpaint = not uniform
+
+    if need_inpaint:
+        # 有纹理 → 只对包含笔画的紧致子区域做 inpaint
+        if gray is None:
+            gray = cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY)
+        stroke = ((gray < 150) & (mask > 0)).astype(np.uint8) * 255
         stroke = cv2.dilate(stroke, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
         stroke = cv2.bitwise_and(stroke, mask)
-        if stroke.sum() == 0:
+        sx, sy, sw, sh = cv2.boundingRect(stroke)
+        if sw == 0 or sh == 0:
             return
-        out = cv2.inpaint(roi, stroke, 4, cv2.INPAINT_TELEA)
-        roi[:, :] = out
+        sp = 8
+        ix0, iy0 = max(0, sx - sp), max(0, sy - sp)
+        ix1, iy1 = min(rw, sx + sw + sp), min(rh, sy + sh + sp)
+        sub_roi = roi[iy0:iy1, ix0:ix1]
+        sub_stroke = stroke[iy0:iy1, ix0:ix1]
+        sub_roi[:, :] = cv2.inpaint(sub_roi, sub_stroke, 4, cv2.INPAINT_TELEA)
         return
 
-    # 平涂 + 羽化
-    alpha = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (0, 0), 1.2)
-    a = alpha[..., None]
-    roi[:, :] = (roi.astype(np.float32) * (1 - a) + bg[None, None, :] * a).astype(np.uint8)
+    if mode == "white":
+        bg = np.array([255, 255, 255], np.uint8)
+    elif box.bg:
+        bg = np.array([int(c) for c in box.bg[:3]], np.uint8)
+    else:
+        # 取偏亮的那些像素的中位数当底色（排除文字笔画），用直方图求分位数避免整块排序
+        if gray is None:
+            gray = cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY)
+        if hist is None:
+            hist = cv2.calcHist([gray], [0], mask, [256], [0, 256]).ravel()
+        thr = int(np.searchsorted(np.cumsum(hist), hist.sum() * 0.65))
+        bmask = ((gray >= thr) & (mask > 0)).astype(np.uint8) * 255
+        cnt = int(np.count_nonzero(bmask))
+        if cnt:
+            bg = np.array([
+                int(np.searchsorted(
+                    np.cumsum(cv2.calcHist([roi], [c], bmask, [256], [0, 256]).ravel()),
+                    cnt * 0.5,
+                ))
+                for c in range(3)
+            ], np.uint8)
+        else:
+            bg = np.array([255, 255, 255], np.uint8)
+
+    # 平涂 + 羽化：纯内部像素直接整块赋值，仅对极窄边缘像素做浮点混合
+    alpha_u8 = cv2.GaussianBlur(mask, (0, 0), 1.2)
+    roi[alpha_u8 == 255] = bg
+    edge = (alpha_u8 > 0) & (alpha_u8 < 255)
+    if edge.any():
+        a = (alpha_u8[edge].astype(np.float32) / 255.0)[:, None]
+        roi[edge] = (roi[edge].astype(np.float32) * (1.0 - a) + bg.astype(np.float32) * a).astype(np.uint8)
 
 
-def render_page(img_rgb: np.ndarray, boxes: list[TextBox], cfg: dict) -> tuple[np.ndarray, dict[int, dict]]:
-    """擦除所有启用的框，再统一嵌字（先擦后写，避免相互覆盖）。"""
-    canvas = img_rgb.copy()
+def draw_boxes_on_image(img: Image.Image, boxes: list[TextBox], cfg: dict) -> dict[int, dict]:
+    """在已完成擦除的 PIL 图上统一嵌字并更新 fit_size。"""
     active = [b for b in boxes if b.enabled and (b.tgt_text or "").strip()]
-
-    for b in active:
-        erase(canvas, b, cfg)
-
-    img = Image.fromarray(canvas)
     infos: dict[int, dict] = {}
     for b in active:
         try:
@@ -687,4 +772,21 @@ def render_page(img_rgb: np.ndarray, boxes: list[TextBox], cfg: dict) -> tuple[n
                     b.fit_size = int(info["size"])
         except Exception as e:  # 字体缺失等，别让整页崩掉
             infos[b.id] = {"error": str(e)}
+    return infos
+
+
+def render_page_image(img_rgb: np.ndarray, boxes: list[TextBox], cfg: dict) -> tuple[Image.Image, dict[int, dict]]:
+    """擦除所有启用的框，再统一嵌字，直接返回 PIL.Image 避免多余拷贝。"""
+    canvas = img_rgb.copy()
+    active = [b for b in boxes if b.enabled and (b.tgt_text or "").strip()]
+    for b in active:
+        erase(canvas, b, cfg)
+    img = Image.fromarray(canvas)
+    infos = draw_boxes_on_image(img, boxes, cfg)
+    return img, infos
+
+
+def render_page(img_rgb: np.ndarray, boxes: list[TextBox], cfg: dict) -> tuple[np.ndarray, dict[int, dict]]:
+    """擦除所有启用的框，再统一嵌字（先擦后写，避免相互覆盖）。"""
+    img, infos = render_page_image(img_rgb, boxes, cfg)
     return np.array(img), infos

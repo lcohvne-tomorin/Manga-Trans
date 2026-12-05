@@ -831,18 +831,63 @@ def _run_job(req: RunReq) -> None:
         if req.mode in ("full", "render"):
             if not docs:
                 docs = _load_all()
-            for i, doc in enumerate(docs, 1):
-                _check_stop()
-                has_text = any(b.enabled and (b.tgt_text or "").strip() for b in doc.boxes)
-                _progress("嵌字", i, len(docs),
-                          f"{doc.page} " + ("渲染中" if has_text else "无译文，原样输出"))
-                try:
-                    pipeline.render_doc(src, doc, cfg)
-                except _Cancelled:
-                    raise
-                except Exception as e:
-                    _fail_page(doc.page, "嵌字", e)
-                    continue
+            r_workers = _detect_workers(len(docs)) if len(docs) > 1 else 1
+            if r_workers > 1:
+                from collections import deque
+                from concurrent.futures import ThreadPoolExecutor
+
+                def _render_one(d: PageDoc):
+                    _check_stop()
+                    try:
+                        pipeline.render_doc(src, d, cfg, use_cache=False)
+                        return d.page, None
+                    except _Cancelled:
+                        raise
+                    except Exception as e:
+                        return d.page, e
+
+                window = max(r_workers * 2, 4)
+                with ThreadPoolExecutor(max_workers=r_workers,
+                                        initializer=_limit_cv_threads) as pool:
+                    pending: deque[tuple[PageDoc, Any]] = deque()
+                    it = iter(docs)
+                    for _ in range(min(window, len(docs))):
+                        d0 = next(it, None)
+                        if d0 is None:
+                            break
+                        pending.append((d0, pool.submit(_render_one, d0)))
+                    i = 0
+                    try:
+                        while pending:
+                            _check_stop()
+                            _d0, fut = pending.popleft()
+                            i += 1
+                            page_name, err = fut.result()
+                            nxt = next(it, None)
+                            if nxt is not None:
+                                pending.append((nxt, pool.submit(_render_one, nxt)))
+                            if err is not None:
+                                _fail_page(page_name, "嵌字", err)
+                            else:
+                                _progress("嵌字", i, len(docs),
+                                          f"{page_name} 完成（{i}/{len(docs)}，{r_workers} 线程并行）")
+                    except _Cancelled:
+                        for _, f in pending:
+                            f.cancel()
+                        raise
+            else:
+                for i, doc in enumerate(docs, 1):
+                    _check_stop()
+                    has_text = any(b.enabled and (b.tgt_text or "").strip() for b in doc.boxes)
+                    _progress("嵌字", i, len(docs),
+                              f"{doc.page} " + ("渲染中" if has_text else "无译文，原样输出"))
+                    try:
+                        pipeline.render_doc(src, doc, cfg, use_cache=False)
+                    except _Cancelled:
+                        raise
+                    except Exception as e:
+                        _fail_page(doc.page, "嵌字", e)
+                        continue
             # 没有页面数据的图（没检测过）也补一份原图，保证输出目录不缺页
             filled = 0
             for p in imgs:

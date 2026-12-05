@@ -285,18 +285,23 @@ def copy_original(src_dir: str | Path, page_name: str) -> Path:
 
 
 def save_image(img_rgb, src_dir: str | Path, page_name: str) -> Path:
+    import io
     from PIL import Image
 
     out = output_path(src_dir, page_name)
-    im = Image.fromarray(img_rgb)
+    im = img_rgb if isinstance(img_rgb, Image.Image) else Image.fromarray(img_rgb)
     ext = out.suffix.lower()
+    buf = io.BytesIO()
+    if ext in (".jpg", ".jpeg"):
+        im.save(buf, format="JPEG", quality=95, subsampling=0)
+    elif ext == ".webp":
+        im.save(buf, format="WEBP", quality=95)
+    else:
+        fmt = Image.registered_extensions().get(ext) or "PNG"
+        im.save(buf, format=fmt)
+    raw = buf.getvalue()
 
     def _do() -> None:
-        if ext in (".jpg", ".jpeg"):
-            im.save(out, quality=95, subsampling=0)
-        elif ext == ".webp":
-            im.save(out, quality=95)
-        else:
-            im.save(out)
+        out.write_bytes(raw)
 
     return _write_out_with_retry(out, _do)

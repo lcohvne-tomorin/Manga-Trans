@@ -4,6 +4,9 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import os
+import threading
 import time
 from pathlib import Path
 from typing import Callable
@@ -372,7 +375,45 @@ def translate_box(doc: PageDoc, box: TextBox, cfg: dict,
 
 # ---------------------------------------------------------------- 渲染
 
-def render_doc(src_dir: str | Path, doc: PageDoc, cfg: dict) -> Path:
+_RENDER_CACHE_LOCK = threading.Lock()
+_SRC_IMG_CACHE: OrderedDict[tuple[str, int, int], np.ndarray] = OrderedDict()
+_ERASED_CACHE: dict[str, object] = {"key": None, "img": None}
+
+
+def _src_cache_key(path: Path) -> tuple[str, int, int]:
+    st = path.stat()
+    return (os.path.normcase(os.path.abspath(str(path))), int(st.st_size), int(st.st_mtime_ns))
+
+
+def _load_source_cached(path: Path) -> tuple[tuple[str, int, int], np.ndarray]:
+    key = _src_cache_key(path)
+    with _RENDER_CACHE_LOCK:
+        hit = _SRC_IMG_CACHE.get(key)
+        if hit is not None:
+            _SRC_IMG_CACHE.move_to_end(key)
+            return key, hit
+    arr = det.load_image(str(path))
+    with _RENDER_CACHE_LOCK:
+        _SRC_IMG_CACHE[key] = arr
+        _SRC_IMG_CACHE.move_to_end(key)
+        while len(_SRC_IMG_CACHE) > 2:
+            _SRC_IMG_CACHE.popitem(last=False)
+    return key, arr
+
+
+def _erased_cache_key(src_key: tuple[str, int, int], active: list[TextBox], bg_mode: str) -> tuple:
+    box_sig = tuple(
+        (
+            int(b.id),
+            tuple((int(p[0]), int(p[1])) for p in b.polygon),
+            tuple(int(c) for c in b.bg) if b.bg else None,
+        )
+        for b in active
+    )
+    return (src_key, bg_mode, box_sig)
+
+
+def render_doc(src_dir: str | Path, doc: PageDoc, cfg: dict, use_cache: bool = True) -> Path:
     src_dir = Path(src_dir)
     # 没有需要嵌字的框（没译文 / 全被排除 / 全是拟声词）→ 原图直接复制过去。
     # 既不重新编码掉画质，也保证输出目录是完整的一整套，缺页就没法打包阅读。
@@ -381,9 +422,31 @@ def render_doc(src_dir: str | Path, doc: PageDoc, cfg: dict) -> Path:
         path = store.copy_original(src_dir, doc.page)
         doc.rendered = False   # 只是原样输出，不算「已出图」——列表黄点仍提示这页还没翻
     else:
-        img = det.load_image(str(src_dir / doc.page))
-        out, infos = render_mod.render_page(img, doc.boxes, cfg)
-        path = store.save_image(out, src_dir, doc.page)
+        src_path = src_dir / doc.page
+        if use_cache:
+            from PIL import Image
+
+            src_key = _src_cache_key(src_path)
+            bg_mode = str(cfg.get("render", {}).get("bg_mode", "auto"))
+            e_key = _erased_cache_key(src_key, active, bg_mode)
+            with _RENDER_CACHE_LOCK:
+                base_pil = _ERASED_CACHE["img"] if _ERASED_CACHE["key"] == e_key else None
+            if base_pil is None:
+                _, img = _load_source_cached(src_path)
+                canvas = img.copy()
+                for b in active:
+                    render_mod.erase(canvas, b, cfg)
+                base_pil = Image.fromarray(canvas)
+                with _RENDER_CACHE_LOCK:
+                    _ERASED_CACHE["key"] = e_key
+                    _ERASED_CACHE["img"] = base_pil
+            work_pil = base_pil.copy()
+            render_mod.draw_boxes_on_image(work_pil, doc.boxes, cfg)
+            path = store.save_image(work_pil, src_dir, doc.page)
+        else:
+            img = det.load_image(str(src_path))
+            out_pil, _infos = render_mod.render_page_image(img, doc.boxes, cfg)
+            path = store.save_image(out_pil, src_dir, doc.page)
         doc.rendered = True
     store.save_page(src_dir, doc)
     return path

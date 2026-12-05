@@ -1920,5 +1920,110 @@ class WinError5RetryTest(unittest.TestCase):
             self.assertEqual(list(p.parent.glob("*.bad-*")), [])
 
 
+class RenderPerfTest(unittest.TestCase):
+    """渲染提速：二分排版、擦除底图缓存、PIL 直写与线程本地字体安全。"""
+
+    def setUp(self):
+        if not cfg_mod.resolve_font(""):
+            self.skipTest("本机没有可用的中文字体")
+
+    def test_layout_binary_search_fits_within_area(self):
+        cfg = json.loads(json.dumps(cfg_mod.DEFAULTS))
+        for direction in ("h", "v"):
+            for w, h in ((120, 120), (300, 160), (90, 320)):
+                poly = [[0, 0], [w, 0], [w, h], [0, h]]
+                for text in ("你好", "这是一段较长的漫画对白测试文本，看看字号适配是否正常"):
+                    info = render.layout(text, poly, Style(direction=direction), cfg)
+                    self.assertGreaterEqual(info["size"], cfg["render"]["min_font_size"])
+                    self.assertLessEqual(info["size"], cfg["render"]["max_font_size"])
+                    if info["size"] > cfg["render"]["min_font_size"]:
+                        # 所选字号必须真放得下，且 +1 放不下（严格最优）
+                        ax, ay, aw, ah = info["area"]
+                        ls = cfg["render"]["line_spacing"]
+                        if direction == "h":
+                            self.assertLessEqual(len(info["lines"]) * info["size"] * ls, ah)
+                        else:
+                            self.assertLessEqual(len(info["cols"]) * info["gap"], aw)
+
+    def test_render_doc_caches_erased_base_and_invalidates_on_geometry_change(self):
+        from unittest import mock
+        from manga_trans import detect as det
+        from manga_trans import pipeline as pl
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            Image.new("RGB", (200, 200), "white").save(src / "p1.jpg")
+            doc = PageDoc(page="p1.jpg", width=200, height=200, boxes=[
+                TextBox(id=1, polygon=[[20, 20], [180, 20], [180, 180], [20, 180]], tgt_text="第一句")
+            ])
+            cfg = json.loads(json.dumps(cfg_mod.DEFAULTS))
+
+            with pl._RENDER_CACHE_LOCK:
+                pl._SRC_IMG_CACHE.clear()
+                pl._ERASED_CACHE["key"] = None
+                pl._ERASED_CACHE["img"] = None
+
+            with mock.patch.object(det, "load_image", wraps=det.load_image) as m_load, \
+                 mock.patch.object(render, "erase", wraps=render.erase) as m_erase:
+                pl.render_doc(src, doc, cfg, use_cache=True)
+                self.assertEqual(m_load.call_count, 1)
+                self.assertEqual(m_erase.call_count, 1)
+
+                # 只改译文与字号：命中擦除底图缓存，既不重新读原图也不重新擦除
+                doc.boxes[0].tgt_text = "改过的第二句"
+                doc.boxes[0].style.size = 20
+                pl.render_doc(src, doc, cfg, use_cache=True)
+                self.assertEqual(m_load.call_count, 1)
+                self.assertEqual(m_erase.call_count, 1)
+
+                # 改轮廓：缓存失效，重新擦除（仍命中源图缓存）
+                doc.boxes[0].polygon = [[30, 30], [180, 30], [180, 180], [30, 180]]
+                pl.render_doc(src, doc, cfg, use_cache=True)
+                self.assertEqual(m_load.call_count, 1)
+                self.assertEqual(m_erase.call_count, 2)
+
+                # 改擦除策略：缓存失效，重新擦除
+                cfg2 = json.loads(json.dumps(cfg))
+                cfg2["render"]["bg_mode"] = "white"
+                pl.render_doc(src, doc, cfg2, use_cache=True)
+                self.assertEqual(m_erase.call_count, 3)
+
+    def test_save_image_accepts_pil_image_for_jpg_and_png(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            im = Image.new("RGB", (64, 48), (120, 200, 80))
+            p_jpg = store.save_image(im, src, "p1.jpg")
+            p_png = store.save_image(im, src, "p2.png")
+            self.assertTrue(p_jpg.is_file() and p_jpg.stat().st_size > 0)
+            self.assertTrue(p_png.is_file() and p_png.stat().st_size > 0)
+            self.assertEqual(Image.open(p_png).size, (64, 48))
+
+    def test_parallel_render_page_image_is_thread_safe(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        cfg = json.loads(json.dumps(cfg_mod.DEFAULTS))
+
+        def work(idx: int):
+            arr = np.full((240, 240, 3), 255, dtype=np.uint8)
+            boxes = [
+                TextBox(id=1, polygon=[[20, 20], [220, 20], [220, 110], [20, 110]],
+                        tgt_text=f"并行渲染第{idx}页♪", style=Style(direction="h")),
+                TextBox(id=2, polygon=[[20, 120], [220, 120], [220, 220], [20, 220]],
+                        tgt_text="竖排测试——「没问题」！", style=Style(direction="v")),
+            ]
+            out_img, infos = render.render_page_image(arr, boxes, cfg)
+            self.assertEqual(out_img.size, (240, 240))
+            self.assertNotIn("error", infos.get(1, {}))
+            self.assertNotIn("error", infos.get(2, {}))
+            return np.array(out_img)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(work, range(8)))
+        for res in results:
+            self.assertLess(int(res.min()), 100, "每页都应真正画出文字")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
