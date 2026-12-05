@@ -1845,5 +1845,80 @@ class ReviewFixRegressionTest(unittest.TestCase):
         self.assertIn("if (!hasActive && !S.outExists && !S.doc.rendered) return;", js)
 
 
+class WinError5RetryTest(unittest.TestCase):
+    """Windows / SMB 网络盘 os.replace 遭遇 WinError 5 拒绝访问时的重试与降级。"""
+
+    def test_atomic_write_retries_transient_permission_error(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "pages" / "_P05.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text('{"old": 1}', encoding="utf-8")
+
+            real_replace = os.replace
+            calls = {"n": 0}
+
+            def flaky_replace(src, dst):
+                calls["n"] += 1
+                if calls["n"] <= 2:
+                    raise PermissionError(13, "拒绝访问", str(src))
+                return real_replace(src, dst)
+
+            with mock.patch("manga_trans.config.os.replace", side_effect=flaky_replace), \
+                 mock.patch("manga_trans.config.time.sleep"):
+                cfg_mod.atomic_write_text(p, '{"new": 2}')
+
+            self.assertEqual(calls["n"], 3)
+            self.assertEqual(p.read_text("utf-8"), '{"new": 2}')
+            self.assertEqual(list(p.parent.glob("*.tmp")), [])
+
+    def test_atomic_write_falls_back_to_direct_overwrite_when_replace_blocked(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "pages" / "_P05.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text('{"old": 1}', encoding="utf-8")
+
+            def always_blocked(src, dst):
+                raise PermissionError(13, "拒绝访问", str(src))
+
+            with mock.patch("manga_trans.config.os.replace", side_effect=always_blocked), \
+                 mock.patch("manga_trans.config.time.sleep"):
+                cfg_mod.atomic_write_text(p, '{"fallback": true}')
+
+            self.assertEqual(p.read_text("utf-8"), '{"fallback": true}')
+            self.assertEqual(list(p.parent.glob("*.tmp")), [])
+
+    def test_atomic_write_overwrites_readonly_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "pages" / "_P05.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text('{"old": 1}', encoding="utf-8")
+            os.chmod(p, 0o444)
+            try:
+                cfg_mod.atomic_write_text(p, '{"writable": true}')
+                self.assertEqual(p.read_text("utf-8"), '{"writable": true}')
+            finally:
+                if p.exists():
+                    os.chmod(p, 0o666)
+
+    def test_load_page_does_not_quarantine_on_permission_error(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            store.save_page(src, _doc())
+            p = store.page_json(src, "p1.jpg")
+
+            with mock.patch.object(store, "read_text_safe", side_effect=PermissionError("locked")):
+                with self.assertRaises(PermissionError):
+                    store.load_page(src, "p1.jpg")
+            self.assertTrue(p.is_file(), "网络盘瞬时锁定不该把完好 JSON 隔离成 .bad-*")
+            self.assertEqual(list(p.parent.glob("*.bad-*")), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

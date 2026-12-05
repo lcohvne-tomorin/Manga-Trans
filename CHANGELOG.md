@@ -5,7 +5,7 @@
 
 ## 版本号规则
 
-**当前版本：v1.19.1**（唯一真值是 `manga_trans/__init__.py` 的 `__version__`，界面顶栏与 `/api/health` 都读它）。
+**当前版本：v1.19.2**（唯一真值是 `manga_trans/__init__.py` 的 `__version__`，界面顶栏与 `/api/health` 都读它）。
 
 | 变更类型 | 递增方式 | 示例 |
 |---|---|---|
@@ -34,6 +34,18 @@
 ## [Unreleased]
 
 （暂无）
+
+---
+
+## [1.19.2] - 2026-12-06
+
+修复 Windows / SMB 网络盘连续保存与渲染时 `os.replace` 偶发 `[WinError 5] 拒绝访问` 的问题。
+
+### Fixed
+
+- **网络盘写盘瞬态锁定重试与降级**：`config.atomic_write_text()` 增加进程内按路径可重入锁 `path_lock()`，在 `os.replace` 遇到 `PermissionError` / `WinError 5/32/33` 时清除目标只读属性并退避重试；若 SMB 服务端仍拒绝覆盖重命名，则退回原地覆写并清理残留 `.tmp`。
+- **读取与出图同步加固**：`store.load_page()` / `load_glossary()` 改用 `read_text_safe()`，遇到 `OSError` / `PermissionError` 直接上抛而不再把偶发锁定的完好页面 JSON 误隔离成 `.bad-*`；`copy_original()` 与 `save_image()` 同样加上 `path_lock` 与瞬态锁定重试。
+- **回归测试**：新增 `WinError5RetryTest` 4 条单测（132 条单测全绿）。
 
 ---
 

@@ -8,6 +8,7 @@ import base64
 import copy
 import json
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -91,6 +92,51 @@ def _deep_merge(base: dict, patch: dict) -> dict:
     return out
 
 
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+_RETRY_DELAYS = (0.02, 0.04, 0.08, 0.12, 0.20, 0.30, 0.50)
+
+
+def path_lock(path: Path) -> threading.RLock:
+    """按规范化路径返回可重入锁，消除同进程并发读写同一文件引起的 WinError 5/32。"""
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+def _is_transient_lock_error(err: OSError) -> bool:
+    return isinstance(err, PermissionError) or getattr(err, "winerror", None) in (5, 32, 33)
+
+
+def _write_text_direct(path: Path, text: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            # 网络盘 / 某些 SMB 实现不支持 fsync，退化成仅 flush。
+            # 断电时丢最后这一笔，但不会因此让整次保存直接失败。
+            pass
+
+
+def read_text_safe(path: Path, encoding: str = "utf-8") -> str:
+    """带路径锁和瞬态锁定重试的文本读取。"""
+    with path_lock(path):
+        for delay in _RETRY_DELAYS[:4]:
+            try:
+                return path.read_text(encoding)
+            except OSError as e:
+                if not _is_transient_lock_error(e):
+                    raise
+                time.sleep(delay)
+        return path.read_text(encoding)
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     """整文件原子替换。
 
@@ -102,26 +148,50 @@ def atomic_write_text(path: Path, text: str) -> None:
     `._*` 当作 AppleDouble 元数据文件，直接拒绝创建，报 "系统找不到指定的文件"。
     症状是打开素材目录后每一页都 500，但图片接口本身正常。改成
     `{name}.{随机}.tmp` 就绕开了，同目录仍是原子 replace。
+
+    在 Windows / SMB 网络盘上，连续保存+渲染或杀毒软件/资源管理器预览可能短暂占用
+    目标文件句柄，导致 `os.replace` 报 `[WinError 5] 拒绝访问` 或 `WinError 32`。
+    这里按路径加锁并退避重试；若服务端仍拒绝覆盖重命名，则退回原地覆写。
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
-    try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                # 网络盘 / 某些 SMB 实现不支持 fsync，退化成仅 flush。
-                # 断电时丢最后这一笔，但不会因此让整次保存直接失败。
-                pass
-        os.replace(tmp, path)
-    finally:
+    with path_lock(path):
         try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
+            _write_text_direct(tmp, text)
+            try:
+                os.replace(tmp, path)
+                return
+            except OSError as e:
+                if not _is_transient_lock_error(e):
+                    raise
+                if path.exists():
+                    try:
+                        os.chmod(path, 0o666)
+                    except OSError:
+                        pass
+                for delay in _RETRY_DELAYS:
+                    time.sleep(delay)
+                    try:
+                        os.replace(tmp, path)
+                        return
+                    except OSError as err:
+                        if not _is_transient_lock_error(err):
+                            raise
+                # 某些 SMB/NAS 或外部读句柄禁止覆盖重命名：退回原地覆写并短暂重试
+                for attempt in range(3):
+                    try:
+                        _write_text_direct(path, text)
+                        return
+                    except OSError as err:
+                        if not _is_transient_lock_error(err) or attempt == 2:
+                            raise
+                        time.sleep(_RETRY_DELAYS[attempt])
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------- 密钥落盘

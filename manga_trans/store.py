@@ -18,7 +18,7 @@ from typing import Any
 
 import yaml
 
-from .config import BLACKLIST_PATH, DATA_DIR, atomic_write_text
+from .config import BLACKLIST_PATH, DATA_DIR, atomic_write_text, path_lock, read_text_safe
 from .models import PageDoc, SchemaVersionError
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
@@ -169,11 +169,15 @@ def load_page(src_dir: str | Path, page_name: str) -> PageDoc | None:
     if not p.is_file():
         return None
     try:
-        return PageDoc.from_dict(json.loads(p.read_text("utf-8")))
+        raw = read_text_safe(p)
+        return PageDoc.from_dict(json.loads(raw))
     except SchemaVersionError:
         # 数据本身没坏，只是比程序新——绝不能当坏文件隔离，更不能被旧版覆盖
         raise
-    except Exception as e:
+    except OSError:
+        # 网络盘偶发锁定（PermissionError / WinError 5/32）绝不能当坏文件隔离
+        raise
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError, KeyError) as e:
         _quarantine(p, e)
         return None
 
@@ -206,7 +210,7 @@ def load_glossary(src_dir: str | Path) -> dict[str, Any]:
     if not p.is_file():
         return empty_glossary()
     try:
-        data = json.loads(p.read_text("utf-8"))
+        data = json.loads(read_text_safe(p))
     except Exception:
         return empty_glossary()
     if not isinstance(data, dict):
@@ -239,6 +243,29 @@ def output_path(src_dir: str | Path, page_name: str) -> Path:
 
 
 
+_IMG_RETRY_DELAYS = (0.03, 0.08, 0.16, 0.30)
+
+
+def _write_out_with_retry(out: Path, writer) -> Path:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with path_lock(out):
+        for delay in _IMG_RETRY_DELAYS:
+            try:
+                writer()
+                return out
+            except OSError as e:
+                if not (isinstance(e, PermissionError) or getattr(e, "winerror", None) in (5, 32, 33)):
+                    raise
+                if out.exists():
+                    try:
+                        os.chmod(out, 0o666)
+                    except OSError:
+                        pass
+                time.sleep(delay)
+        writer()
+    return out
+
+
 def copy_original(src_dir: str | Path, page_name: str) -> Path:
     """把原图原样复制到输出目录。
 
@@ -247,25 +274,29 @@ def copy_original(src_dir: str | Path, page_name: str) -> Path:
     """
     src = Path(src_dir) / page_name
     out = output_path(src_dir, page_name)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, out)
-    # copy2 会把源文件的旧 mtime 一起带过来。前端拿 mtime 当图片版本号做缓存失效，
-    # 时间戳倒退可能让它继续用缓存里的旧图——这里统一改成"现在"。
-    os.utime(out, None)
-    return out
+
+    def _do() -> None:
+        shutil.copy2(src, out)
+        # copy2 会把源文件的旧 mtime 一起带过来。前端拿 mtime 当图片版本号做缓存失效，
+        # 时间戳倒退可能让它继续用缓存里的旧图——这里统一改成"现在"。
+        os.utime(out, None)
+
+    return _write_out_with_retry(out, _do)
 
 
 def save_image(img_rgb, src_dir: str | Path, page_name: str) -> Path:
     from PIL import Image
 
     out = output_path(src_dir, page_name)
-    out.parent.mkdir(parents=True, exist_ok=True)
     im = Image.fromarray(img_rgb)
     ext = out.suffix.lower()
-    if ext in (".jpg", ".jpeg"):
-        im.save(out, quality=95, subsampling=0)
-    elif ext == ".webp":
-        im.save(out, quality=95)
-    else:
-        im.save(out)
-    return out
+
+    def _do() -> None:
+        if ext in (".jpg", ".jpeg"):
+            im.save(out, quality=95, subsampling=0)
+        elif ext == ".webp":
+            im.save(out, quality=95)
+        else:
+            im.save(out)
+
+    return _write_out_with_retry(out, _do)
