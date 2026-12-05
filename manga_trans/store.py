@@ -1,6 +1,6 @@
 """项目存储：页面 JSON 读写、拟声词黑名单、目录扫描。
 
-输出目录约定：<源目录>_zh/
+输出目录约定：[中国翻译]<源目录名>/
   ├─ p001.jpg           渲染结果
   └─ .mangatrans/
        ├─ project.json
@@ -108,9 +108,21 @@ def _natural_key(name: str):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
 
 
+OUTPUT_DIR_PREFIX = "[中国翻译]"
+
+
 def project_dir(src_dir: str | Path) -> Path:
+    """源目录对应的输出目录：`[中国翻译]<源目录名>`，放在同级。
+
+    前缀而不是后缀，是为了在资源管理器里一眼认出来，而且 `[` 开头会排到
+    字母/数字前面，一屏里所有译文目录自然聚在一起。
+
+    注意这个前缀只用**半角**方括号：全角【】在部分终端和脚本里宽度对不齐。
+    也别随手改成以点开头（比如 `.{name}`）—— SMB 盘会把 `._*` 当 AppleDouble
+    拒收，参见 config.atomic_write_text。
+    """
     src = Path(src_dir)
-    return src.parent / f"{src.name}_zh"
+    return src.parent / f"{OUTPUT_DIR_PREFIX}{src.name}"
 
 
 def meta_dir(src_dir: str | Path) -> Path:

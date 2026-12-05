@@ -89,6 +89,13 @@ class StoreTest(unittest.TestCase):
         store.DATA_DIR = self._old_data_dir
         self._tmp.cleanup()
 
+    def test_project_dir_uses_prefix_not_zh_suffix(self):
+        """输出目录是 `[中国翻译]<源目录名>`，和源目录并排。"""
+        d = store.project_dir(self.src)
+        self.assertEqual(d.name, f"[中国翻译]{self.src.name}")
+        self.assertEqual(d.parent, self.src.parent)
+        self.assertEqual(store.meta_dir(self.src).name, ".mangatrans")
+
     def test_save_load_roundtrip(self):
         store.save_page(self.src, _doc())
         p = store.page_json(self.src, "p1.jpg")

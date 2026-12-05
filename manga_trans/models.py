@@ -1,7 +1,7 @@
 """页面数据契约。
 
 一个页面 = 一份 PageDoc，序列化成 JSON 存在
-  <源目录>_zh/.mangatrans/pages/<页名>.json
+  [中国翻译]<源目录>/.mangatrans/pages/<页名>.json
 这份 JSON 是整个工具的中间产物：检测、识别、翻译、嵌字、人工校对全部围绕它转。
 """
 from __future__ import annotations
