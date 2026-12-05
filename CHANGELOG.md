@@ -5,7 +5,7 @@
 
 ## 版本号规则
 
-**当前版本：v1.19.3**（唯一真值是 `manga_trans/__init__.py` 的 `__version__`，界面顶栏与 `/api/health` 都读它）。
+**当前版本：v1.20.0**（唯一真值是 `manga_trans/__init__.py` 的 `__version__`，界面顶栏与 `/api/health` 都读它）。
 
 | 变更类型 | 递增方式 | 示例 |
 |---|---|---|
@@ -34,6 +34,22 @@
 ## [Unreleased]
 
 （暂无）
+
+---
+
+## [1.20.0] - 2026-12-06
+
+交互精修成图改用内存缓冲直出，每 5 分钟自动落盘（支持 `Ctrl+S`、切目录、批量运行与关窗退出时立即刷盘），消除预览时对 `Y:\` 等 SMB 网络盘的反复大文件读写。
+
+### Added
+
+- **成图内存缓冲与 5 分钟自动刷盘**：`store` 新增输出缓冲 `_OUT_CACHE`（受 `MAX_PENDING_BYTES` 256MB 软上限保护，超限时优先把最早的脏条目写盘）与后台 `auto-flush` 线程（默认 300s，可通过环境变量 `MANGA_TRANS_FLUSH_SECONDS` / `MANGA_TRANS_MEM_CACHE_MB` 调整）。
+- **新增刷盘接口与健康状态字段**：新增 `POST /api/flush` 触发手动刷盘；`GET /api/health` 新增 `pending_flush` 计数；`FastAPI` `lifespan` 与 `atexit` 在退出时自动刷完剩余内存成图，`desktop.py` 关闭等待放宽至 30s。
+
+### Changed
+
+- **交互渲染默认内存直出**：`POST /api/page/render` 新增 `flush` 字段（默认 `false`），`runAutoRender` / `quickRender` 等交互渲染成图先驻留内存，`/api/img?kind=out` 直接从内存返回字节，跳过刚写盘又回读的网络往返；`Ctrl+S`（`renderCurrent`）、切换目录、启动批量渲染前立即刷盘。页面 JSON（约 5KB）仍实时写盘不延迟。
+- **回归测试**：新增 `MemoryOutputBufferTest` 6 条单测（延迟写盘与手动刷盘、`GET /api/img` 内存直出、`flush=true` 立即落盘、定时刷盘线程、内存上限溢出写盘、并发重绘版本号保护），142 条单测全绿。
 
 ---
 

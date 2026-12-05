@@ -413,13 +413,14 @@ def _erased_cache_key(src_key: tuple[str, int, int], active: list[TextBox], bg_m
     return (src_key, bg_mode, box_sig)
 
 
-def render_doc(src_dir: str | Path, doc: PageDoc, cfg: dict, use_cache: bool = True) -> Path:
+def render_doc(src_dir: str | Path, doc: PageDoc, cfg: dict, use_cache: bool = True,
+               defer_disk: bool = False) -> Path:
     src_dir = Path(src_dir)
     # 没有需要嵌字的框（没译文 / 全被排除 / 全是拟声词）→ 原图直接复制过去。
     # 既不重新编码掉画质，也保证输出目录是完整的一整套，缺页就没法打包阅读。
     active = [b for b in doc.boxes if b.enabled and (b.tgt_text or "").strip()]
     if not active:
-        path = store.copy_original(src_dir, doc.page)
+        path = store.copy_original(src_dir, doc.page, defer_disk=defer_disk)
         doc.rendered = False   # 只是原样输出，不算「已出图」——列表黄点仍提示这页还没翻
     else:
         src_path = src_dir / doc.page
@@ -442,11 +443,11 @@ def render_doc(src_dir: str | Path, doc: PageDoc, cfg: dict, use_cache: bool = T
                     _ERASED_CACHE["img"] = base_pil
             work_pil = base_pil.copy()
             render_mod.draw_boxes_on_image(work_pil, doc.boxes, cfg)
-            path = store.save_image(work_pil, src_dir, doc.page)
+            path = store.save_image(work_pil, src_dir, doc.page, defer_disk=defer_disk)
         else:
             img = det.load_image(str(src_path))
             out_pil, _infos = render_mod.render_page_image(img, doc.boxes, cfg)
-            path = store.save_image(out_pil, src_dir, doc.page)
+            path = store.save_image(out_pil, src_dir, doc.page, defer_disk=defer_disk)
         doc.rendered = True
     store.save_page(src_dir, doc)
     return path

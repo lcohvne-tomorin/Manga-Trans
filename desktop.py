@@ -457,7 +457,7 @@ def main() -> int:
         if server is not None:
             server.should_exit = True
             if thread is not None:
-                thread.join(6)
+                thread.join(30)
         msgbox("窗口没能打开，改用浏览器打开。详情见 data/desktop.log",
                "Manga-Trans", MB_OK | MB_ICONWARNING)
         if reuse:
@@ -474,7 +474,7 @@ def main() -> int:
     if server is not None:
         server.should_exit = True
         if thread is not None:
-            thread.join(6)
+            thread.join(30)
     log("已退出")
     return 0 if state["ok"] else 1
 

@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import atexit
+from contextlib import asynccontextmanager
 import json
 import os
 import threading
@@ -15,7 +17,7 @@ from typing import Any
 import cv2
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -31,7 +33,18 @@ from ..models import PageDoc, SchemaVersionError, Style, TextBox
 ROOT = Path(__file__).resolve().parent.parent.parent
 STATIC = Path(__file__).resolve().parent / "static"
 
-app = FastAPI(title="Manga-Trans", docs_url=None, redoc_url=None)
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    store.start_auto_flush()
+    try:
+        yield
+    finally:
+        store.stop_auto_flush()
+
+
+atexit.register(store.flush_pending_outputs)
+app = FastAPI(title="Manga-Trans", docs_url=None, redoc_url=None, lifespan=_lifespan)
 
 
 @app.exception_handler(SchemaVersionError)
@@ -134,6 +147,14 @@ class OpenReq(BaseModel):
 class PageReq(BaseModel):
     dir: str
     name: str
+
+
+class RenderReq(PageReq):
+    flush: bool = False
+
+
+class FlushReq(BaseModel):
+    dir: str = ""
 
 
 class SaveReq(BaseModel):
@@ -267,15 +288,15 @@ def open_dir(req: OpenReq):
                           "boxes": 0, "translated": 0, "lang": "", "version": 0,
                           "error": str(e)})
             continue
-        out_file = store.output_path(src, img.name)
+        out_exists = store.output_exists(src, img.name)
         pages.append({
             "name": img.name,
             "has_doc": doc is not None,
-            "rendered": out_file.is_file() and (doc.rendered if doc else False),
+            "rendered": out_exists and (doc.rendered if doc else False),
             "boxes": len(doc.boxes) if doc else 0,
             "translated": sum(1 for b in doc.boxes if b.tgt_text) if doc else 0,
             "lang": doc.lang if doc else "",
-            "version": int(out_file.stat().st_mtime) if out_file.is_file() else 0,
+            "version": store.output_version(src, img.name),
         })
     return {
         "dir": str(src),
@@ -301,7 +322,6 @@ def get_page(dir: str, name: str, prepare: int = 0):
 
 
 def _doc_payload(src: Path, doc: PageDoc) -> dict:
-    out = store.output_path(src, doc.page)
     # 顺手算一遍每个框的实际字号（只算不画，很快），
     # 这样界面在「自动」模式下也能显示真实数值，方便抄到别的框。
     cfg = cfg_mod.load_config()
@@ -316,8 +336,8 @@ def _doc_payload(src: Path, doc: PageDoc) -> dict:
     return {
         "doc": doc.to_dict(),
         "areas": {str(b.id): list(render_mod.area_for(b.style, b.polygon, cfg)) for b in doc.boxes},
-        "out_exists": out.is_file(),
-        "version": int(out.stat().st_mtime) if out.is_file() else 0,
+        "out_exists": store.output_exists(src, doc.page),
+        "version": store.output_version(src, doc.page),
         "fonts": [f["name"] for f in cfg_mod.discover_fonts()],
     }
 
@@ -347,7 +367,7 @@ def save_page(req: SaveReq):
 
 
 @app.post("/api/page/render")
-def render_page(req: PageReq):
+def render_page(req: RenderReq):
     _assert_idle("渲染页面")
     src = Path(req.dir)
     doc = store.load_page(src, req.name)
@@ -356,12 +376,15 @@ def render_page(req: PageReq):
     try:
         cfg = cfg_mod.load_config()
         doc.updated_at = time.time()
-        path = pipeline.render_doc(src, doc, cfg)
+        path = pipeline.render_doc(src, doc, cfg, use_cache=True, defer_disk=not req.flush)
+        if req.flush:
+            store.flush_pending_outputs(src)
     except Exception as e:
         raise HTTPException(500, f"渲染失败：{e}")
-    return {"ok": True, "out": str(path), "version": int(path.stat().st_mtime),
+    return {"ok": True, "out": str(path), "version": store.output_version(src, req.name),
             "updated_at": doc.updated_at,
             "rendered": bool(doc.rendered),
+            "pending_flush": store.pending_output_count(),
             "sizes": {str(b.id): int(b.fit_size) for b in doc.boxes},
             "areas": {str(b.id): list(render_mod.area_for(b.style, b.polygon, cfg)) for b in doc.boxes}}
 
@@ -829,6 +852,7 @@ def _run_job(req: RunReq) -> None:
             _check_stop()
 
         if req.mode in ("full", "render"):
+            store.flush_pending_outputs(src)
             if not docs:
                 docs = _load_all()
             r_workers = _detect_workers(len(docs)) if len(docs) > 1 else 1
@@ -892,7 +916,7 @@ def _run_job(req: RunReq) -> None:
             filled = 0
             for p in imgs:
                 _check_stop()
-                if not store.output_path(src, p.name).is_file():
+                if not store.output_exists(src, p.name):
                     try:
                         store.copy_original(src, p.name)
                     except Exception as e:
@@ -948,10 +972,24 @@ def fonts():
     return {"fonts": cfg_mod.discover_fonts()}
 
 
+@app.post("/api/flush")
+def flush_outputs(req: FlushReq | None = None):
+    target = (req.dir if req else "").strip() or None
+    return store.flush_pending_outputs(target)
+
+
 @app.get("/api/img")
 def image(dir: str, name: str, kind: str = "orig", v: int = 0):
     src = Path(dir)
     if kind == "out":
+        cached = store.get_cached_output(src, name)
+        if cached is not None:
+            raw, loc, _ver = cached
+            if raw is not None:
+                return Response(content=raw, media_type=str(loc), headers={"Cache-Control": "no-cache"})
+            p = Path(loc)
+            if p.is_file():
+                return FileResponse(str(p), headers={"Cache-Control": "no-cache"})
         p = store.output_path(src, name)
     else:
         p = src / name
@@ -970,6 +1008,7 @@ def health():
         "api_configured": bool(cfg["api"].get("api_key")),
         "model": cfg["api"].get("model"),
         "base_url": cfg["api"].get("base_url"),
+        "pending_flush": store.pending_output_count(),
     }
 
 

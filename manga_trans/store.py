@@ -8,10 +8,15 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+from dataclasses import dataclass
+import io
 import json
+import mimetypes
 import os
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -245,6 +250,47 @@ def output_path(src_dir: str | Path, page_name: str) -> Path:
 
 _IMG_RETRY_DELAYS = (0.03, 0.08, 0.16, 0.30)
 
+AUTO_FLUSH_INTERVAL = float(os.environ.get("MANGA_TRANS_FLUSH_SECONDS") or 300)
+MAX_PENDING_BYTES = int(float(os.environ.get("MANGA_TRANS_MEM_CACHE_MB") or 256) * 1024 * 1024)
+MAX_CLEAN_ENTRIES = 8
+
+
+@dataclass
+class _OutEntry:
+    path: Path
+    raw: bytes | None
+    src: Path | None
+    media_type: str
+    version: int
+    dirty: bool
+    updated_at: float
+
+
+_OUT_MEM_LOCK = threading.Lock()
+_OUT_CACHE: OrderedDict[str, _OutEntry] = OrderedDict()
+_FLUSH_LOCK = threading.Lock()
+_FLUSH_STOP = threading.Event()
+_FLUSH_THREAD: threading.Thread | None = None
+
+
+def _out_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _next_version(prev: int = 0) -> int:
+    return max(int(time.time() * 1000), prev + 1)
+
+
+def _media_type_for(path: Path) -> str:
+    return mimetypes.guess_type(path.name)[0] or "image/jpeg"
+
+
+def _trim_clean_locked() -> None:
+    clean_keys = [k for k, v in _OUT_CACHE.items() if not v.dirty]
+    while len(clean_keys) > MAX_CLEAN_ENTRIES:
+        oldest = clean_keys.pop(0)
+        _OUT_CACHE.pop(oldest, None)
+
 
 def _write_out_with_retry(out: Path, writer) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -266,7 +312,151 @@ def _write_out_with_retry(out: Path, writer) -> Path:
     return out
 
 
-def copy_original(src_dir: str | Path, page_name: str) -> Path:
+def _flush_snapshot(key: str, snap: _OutEntry) -> None:
+    if snap.raw is not None:
+        raw = snap.raw
+        out = snap.path
+        _write_out_with_retry(out, lambda: out.write_bytes(raw))
+    elif snap.src is not None:
+        src = snap.src
+        out = snap.path
+
+        def _do_copy() -> None:
+            shutil.copy2(src, out)
+            os.utime(out, None)
+
+        _write_out_with_retry(out, _do_copy)
+    with _OUT_MEM_LOCK:
+        cur = _OUT_CACHE.get(key)
+        if cur is not None and cur.version == snap.version:
+            cur.dirty = False
+        _trim_clean_locked()
+
+
+def _spill_excess_dirty() -> None:
+    while True:
+        target: tuple[str, _OutEntry] | None = None
+        with _OUT_MEM_LOCK:
+            dirty_bytes = sum(len(v.raw) for v in _OUT_CACHE.values() if v.dirty and v.raw is not None)
+            if dirty_bytes <= MAX_PENDING_BYTES:
+                return
+            for k, v in _OUT_CACHE.items():
+                if v.dirty:
+                    target = (k, _OutEntry(v.path, v.raw, v.src, v.media_type, v.version, v.dirty, v.updated_at))
+                    break
+        if target is None:
+            return
+        _flush_snapshot(target[0], target[1])
+
+
+def output_exists(src_dir: str | Path, page_name: str) -> bool:
+    out = output_path(src_dir, page_name)
+    key = _out_key(out)
+    with _OUT_MEM_LOCK:
+        if key in _OUT_CACHE:
+            return True
+    return out.is_file()
+
+
+def output_version(src_dir: str | Path, page_name: str) -> int:
+    out = output_path(src_dir, page_name)
+    key = _out_key(out)
+    with _OUT_MEM_LOCK:
+        entry = _OUT_CACHE.get(key)
+        if entry is not None:
+            return entry.version
+    return int(out.stat().st_mtime) if out.is_file() else 0
+
+
+def get_cached_output(src_dir: str | Path, page_name: str) -> tuple[bytes | None, str | Path, int] | None:
+    out = output_path(src_dir, page_name)
+    key = _out_key(out)
+    with _OUT_MEM_LOCK:
+        entry = _OUT_CACHE.get(key)
+        if entry is None:
+            return None
+        _OUT_CACHE.move_to_end(key)
+        if entry.raw is not None:
+            return entry.raw, entry.media_type, entry.version
+        if entry.src is not None:
+            return None, entry.src, entry.version
+    return None
+
+
+def pending_output_stats() -> dict[str, int]:
+    with _OUT_MEM_LOCK:
+        dirty = [v for v in _OUT_CACHE.values() if v.dirty]
+        return {
+            "count": len(dirty),
+            "bytes": sum(len(v.raw) for v in dirty if v.raw is not None),
+        }
+
+
+def pending_output_count() -> int:
+    with _OUT_MEM_LOCK:
+        return sum(1 for v in _OUT_CACHE.values() if v.dirty)
+
+
+def flush_pending_outputs(src_dir: str | Path | None = None) -> dict[str, Any]:
+    """把内存里尚未写盘的成图全部落盘。只按 version 匹配清除 dirty，避免并发重绘丢新图。"""
+    prefix = os.path.normcase(os.path.abspath(str(project_dir(src_dir)))) if src_dir else ""
+    with _OUT_MEM_LOCK:
+        snaps: list[tuple[str, _OutEntry]] = []
+        for k, v in _OUT_CACHE.items():
+            if not v.dirty:
+                continue
+            if prefix and os.path.normcase(os.path.abspath(str(v.path.parent))) != prefix:
+                continue
+            snaps.append((k, _OutEntry(v.path, v.raw, v.src, v.media_type, v.version, v.dirty, v.updated_at)))
+
+    flushed = 0
+    errors: list[str] = []
+    for k, snap in snaps:
+        try:
+            _flush_snapshot(k, snap)
+            flushed += 1
+        except Exception as e:
+            errors.append(f"{snap.path.name}: {e}")
+    return {"flushed": flushed, "failed": errors, "remaining": pending_output_count()}
+
+
+def start_auto_flush(interval: float | None = None) -> None:
+    """启动后台定时刷盘线程（默认每 5 分钟把内存缓冲的成图同步到磁盘）。"""
+    global _FLUSH_THREAD
+    sec = AUTO_FLUSH_INTERVAL if interval is None else float(interval)
+    if sec <= 0:
+        return
+    with _FLUSH_LOCK:
+        if _FLUSH_THREAD is not None and _FLUSH_THREAD.is_alive():
+            return
+        _FLUSH_STOP.clear()
+
+        def _loop() -> None:
+            while not _FLUSH_STOP.wait(sec):
+                if pending_output_count() > 0:
+                    try:
+                        flush_pending_outputs()
+                    except Exception:
+                        pass
+
+        t = threading.Thread(target=_loop, name="auto-flush", daemon=True)
+        t.start()
+        _FLUSH_THREAD = t
+
+
+def stop_auto_flush() -> dict[str, Any]:
+    """停止定时刷盘线程，并同步把内存中剩余未落盘成图全部写出。"""
+    global _FLUSH_THREAD
+    with _FLUSH_LOCK:
+        _FLUSH_STOP.set()
+        t = _FLUSH_THREAD
+        _FLUSH_THREAD = None
+    if t is not None and t.is_alive():
+        t.join(timeout=10.0)
+    return flush_pending_outputs()
+
+
+def copy_original(src_dir: str | Path, page_name: str, defer_disk: bool = False) -> Path:
     """把原图原样复制到输出目录。
 
     这一页不需要重绘（没译文 / 全被排除）时用它——逐字节复制，不重新编码，
@@ -274,6 +464,20 @@ def copy_original(src_dir: str | Path, page_name: str) -> Path:
     """
     src = Path(src_dir) / page_name
     out = output_path(src_dir, page_name)
+    key = _out_key(out)
+    mtype = _media_type_for(out)
+
+    if defer_disk:
+        with _OUT_MEM_LOCK:
+            prev = _OUT_CACHE.get(key)
+            ver = _next_version(prev.version if prev else 0)
+            _OUT_CACHE[key] = _OutEntry(
+                path=out, raw=None, src=src, media_type=mtype,
+                version=ver, dirty=True, updated_at=time.time(),
+            )
+            _OUT_CACHE.move_to_end(key)
+            _trim_clean_locked()
+        return out
 
     def _do() -> None:
         shutil.copy2(src, out)
@@ -281,11 +485,20 @@ def copy_original(src_dir: str | Path, page_name: str) -> Path:
         # 时间戳倒退可能让它继续用缓存里的旧图——这里统一改成"现在"。
         os.utime(out, None)
 
-    return _write_out_with_retry(out, _do)
+    _write_out_with_retry(out, _do)
+    with _OUT_MEM_LOCK:
+        prev = _OUT_CACHE.get(key)
+        ver = _next_version(prev.version if prev else 0)
+        _OUT_CACHE[key] = _OutEntry(
+            path=out, raw=None, src=src, media_type=mtype,
+            version=ver, dirty=False, updated_at=time.time(),
+        )
+        _OUT_CACHE.move_to_end(key)
+        _trim_clean_locked()
+    return out
 
 
-def save_image(img_rgb, src_dir: str | Path, page_name: str) -> Path:
-    import io
+def save_image(img_rgb, src_dir: str | Path, page_name: str, defer_disk: bool = False) -> Path:
     from PIL import Image
 
     out = output_path(src_dir, page_name)
@@ -300,8 +513,22 @@ def save_image(img_rgb, src_dir: str | Path, page_name: str) -> Path:
         fmt = Image.registered_extensions().get(ext) or "PNG"
         im.save(buf, format=fmt)
     raw = buf.getvalue()
+    key = _out_key(out)
+    mtype = _media_type_for(out)
 
-    def _do() -> None:
-        out.write_bytes(raw)
+    if not defer_disk:
+        _write_out_with_retry(out, lambda: out.write_bytes(raw))
 
-    return _write_out_with_retry(out, _do)
+    with _OUT_MEM_LOCK:
+        prev = _OUT_CACHE.get(key)
+        ver = _next_version(prev.version if prev else 0)
+        _OUT_CACHE[key] = _OutEntry(
+            path=out, raw=raw, src=None, media_type=mtype,
+            version=ver, dirty=defer_disk, updated_at=time.time(),
+        )
+        _OUT_CACHE.move_to_end(key)
+        _trim_clean_locked()
+
+    if defer_disk:
+        _spill_excess_dirty()
+    return out

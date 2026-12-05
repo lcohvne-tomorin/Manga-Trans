@@ -12,6 +12,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -1701,6 +1702,8 @@ class ReviewFixRegressionTest(unittest.TestCase):
             ts2 = r2.json()["updated_at"]
             self.assertGreaterEqual(ts2, ts1)
             self.assertAlmostEqual(store.load_page(src, "p1.jpg").updated_at, ts2, places=3)
+            with store._OUT_MEM_LOCK:
+                store._OUT_CACHE.clear()
 
     def test_addbox_uses_block_for_ja_and_reocr_uses_recognize_for_en(self):
         from unittest import mock
@@ -2023,6 +2026,160 @@ class RenderPerfTest(unittest.TestCase):
             results = list(pool.map(work, range(8)))
         for res in results:
             self.assertLess(int(res.min()), 100, "每页都应真正画出文字")
+
+
+class MemoryOutputBufferTest(unittest.TestCase):
+    """渲染成图先驻留内存、预览直出、每 5 分钟或 Ctrl+S / 退出时落盘。"""
+
+    def setUp(self):
+        store.stop_auto_flush()
+        with store._OUT_MEM_LOCK:
+            store._OUT_CACHE.clear()
+
+    def tearDown(self):
+        store.stop_auto_flush()
+        with store._OUT_MEM_LOCK:
+            store._OUT_CACHE.clear()
+
+    def test_defer_disk_and_manual_flush(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            im = Image.new("RGB", (80, 60), (200, 120, 80))
+            out_path = store.save_image(im, src, "p1.jpg", defer_disk=True)
+
+            self.assertFalse(out_path.exists(), "延迟写盘模式不应立刻写到磁盘")
+            self.assertTrue(store.output_exists(src, "p1.jpg"))
+            self.assertEqual(store.pending_output_count(), 1)
+            cached = store.get_cached_output(src, "p1.jpg")
+            self.assertIsNotNone(cached)
+            raw, mtype, ver = cached
+            self.assertIsNotNone(raw)
+            self.assertEqual(mtype, "image/jpeg")
+            self.assertGreater(ver, 0)
+
+            res = store.flush_pending_outputs(src)
+            self.assertEqual(res["flushed"], 1)
+            self.assertEqual(res["failed"], [])
+            self.assertEqual(res["remaining"], 0)
+            self.assertTrue(out_path.is_file())
+            self.assertEqual(out_path.read_bytes(), raw)
+
+    def test_web_render_deferred_serves_from_memory_and_flushes(self):
+        from fastapi.testclient import TestClient
+        from manga_trans.web import app as web
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            src.mkdir()
+            Image.new("RGB", (160, 160), "white").save(src / "p1.jpg")
+            doc = PageDoc(page="p1.jpg", width=160, height=160, lang="ja", boxes=[
+                TextBox(id=1, polygon=[[20, 20], [140, 20], [140, 140], [20, 140]],
+                        src_text="テスト", tgt_text="测试"),
+            ])
+            store.save_page(src, doc)
+            out_file = store.output_path(src, "p1.jpg")
+
+            c = TestClient(web.app)
+            r = c.post("/api/page/render", json={"dir": str(src), "name": "p1.jpg"})
+            self.assertEqual(r.status_code, 200, r.text)
+            body = r.json()
+            self.assertTrue(body["rendered"])
+            self.assertEqual(body["pending_flush"], 1)
+            self.assertFalse(out_file.exists(), "默认渲染应暂存内存不写盘")
+
+            img_resp = c.get("/api/img", params={"dir": str(src), "name": "p1.jpg", "kind": "out", "v": body["version"]})
+            self.assertEqual(img_resp.status_code, 200)
+            self.assertTrue(img_resp.headers["content-type"].startswith("image/"))
+            self.assertGreater(len(img_resp.content), 100)
+
+            open_resp = c.post("/api/open", json={"dir": str(src)}).json()
+            self.assertTrue(open_resp["pages"][0]["rendered"])
+            page_resp = c.get("/api/page", params={"dir": str(src), "name": "p1.jpg"}).json()
+            self.assertTrue(page_resp["out_exists"])
+
+            flushed = c.post("/api/flush", json={"dir": str(src)}).json()
+            self.assertEqual(flushed["flushed"], 1)
+            self.assertEqual(flushed["remaining"], 0)
+            self.assertTrue(out_file.is_file())
+            self.assertEqual(out_file.read_bytes(), img_resp.content)
+
+    def test_web_render_with_flush_true_writes_immediately(self):
+        from fastapi.testclient import TestClient
+        from manga_trans.web import app as web
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            src.mkdir()
+            Image.new("RGB", (120, 120), "white").save(src / "p1.jpg")
+            doc = PageDoc(page="p1.jpg", width=120, height=120, lang="ja", boxes=[
+                TextBox(id=1, polygon=[[10, 10], [110, 10], [110, 110], [10, 110]],
+                        src_text="テスト", tgt_text="保存"),
+            ])
+            store.save_page(src, doc)
+            out_file = store.output_path(src, "p1.jpg")
+
+            c = TestClient(web.app)
+            r = c.post("/api/page/render", json={"dir": str(src), "name": "p1.jpg", "flush": True})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["pending_flush"], 0)
+            self.assertTrue(out_file.is_file())
+
+    def test_auto_flush_thread_writes_dirty_entries_and_stops_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            im = Image.new("RGB", (60, 60), "white")
+            out_file = store.save_image(im, src, "p1.jpg", defer_disk=True)
+            self.assertFalse(out_file.exists())
+
+            store.start_auto_flush(interval=0.05)
+            try:
+                deadline = time.time() + 3.0
+                while time.time() < deadline and not out_file.is_file():
+                    time.sleep(0.03)
+                self.assertTrue(out_file.is_file(), "后台定时刷盘线程应自动将脏成图落盘")
+                self.assertEqual(store.pending_output_count(), 0)
+            finally:
+                store.stop_auto_flush()
+
+    def test_dirty_memory_limit_spills_oldest_entries_to_disk(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            old_cap = store.MAX_PENDING_BYTES
+            store.MAX_PENDING_BYTES = 100
+            try:
+                im1 = Image.new("RGB", (120, 120), (10, 20, 30))
+                im2 = Image.new("RGB", (120, 120), (40, 50, 60))
+                p1 = store.save_image(im1, src, "p1.jpg", defer_disk=True)
+                p2 = store.save_image(im2, src, "p2.jpg", defer_disk=True)
+                self.assertTrue(p1.is_file(), "超出内存上限时应先将最早的脏条目落盘")
+                self.assertTrue(p2.is_file())
+                self.assertEqual(store.pending_output_count(), 0)
+            finally:
+                store.MAX_PENDING_BYTES = old_cap
+
+    def test_concurrent_re_render_preserves_new_dirty_flag_after_flush(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            im1 = Image.new("RGB", (60, 60), (10, 10, 10))
+            im2 = Image.new("RGB", (60, 60), (200, 200, 200))
+            out_file = store.save_image(im1, src, "p1.jpg", defer_disk=True)
+            key = store._out_key(out_file)
+            with store._OUT_MEM_LOCK:
+                e1 = store._OUT_CACHE[key]
+                snap1 = store._OutEntry(e1.path, e1.raw, e1.src, e1.media_type, e1.version, e1.dirty, e1.updated_at)
+
+            # 模拟刷盘期间同一页又被重新渲染成新版本
+            store.save_image(im2, src, "p1.jpg", defer_disk=True)
+            store._flush_snapshot(key, snap1)
+
+            with store._OUT_MEM_LOCK:
+                cur = store._OUT_CACHE[key]
+                self.assertTrue(cur.dirty, "旧快照写完绝不能把新版本的 dirty 标清掉")
+                self.assertGreater(cur.version, snap1.version)
 
 
 if __name__ == "__main__":

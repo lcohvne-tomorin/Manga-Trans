@@ -377,6 +377,9 @@ async function openDir(dir, keepPage) {
   // 必须在覆盖 S.dir 之前保存：saveDoc 是按 S.dir 落盘的，
   // 先换 S.dir 再存，会把旧目录的页面文档写进新目录。
   if (!(await commitBeforeLeave())) return;
+  if (S.dir && S.dir !== dir) {
+    api("/api/flush", { dir: S.dir }).catch(() => {});
+  }
   try {
     const data = await api("/api/open", { dir });
     S.dir = data.dir;
@@ -1233,7 +1236,7 @@ async function renderCurrent(opts = {}) {
   cancelAutoRender();
   try {
     if (!(await saveDoc())) return false;
-    const r = await api("/api/page/render", { dir: S.dir, name: S.cur });
+    const r = await api("/api/page/render", { dir: S.dir, name: S.cur, flush: !opts.silent });
     S.outExists = true;
     S.outVersion = r.version;
     S.doc.rendered = !!r.rendered;
@@ -1243,7 +1246,7 @@ async function renderCurrent(opts = {}) {
     S.mode = "out";
     updateModeButtons();
     drawCanvas();
-    if (!opts.silent) toast("已渲染 " + S.cur, "done");
+    if (!opts.silent) toast("已渲染并保存 " + S.cur, "done");
     const p = S.pages.find((x) => x.name === S.cur);
     if (p) {
       p.rendered = !!r.rendered;
