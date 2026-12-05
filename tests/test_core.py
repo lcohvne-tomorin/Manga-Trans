@@ -721,6 +721,59 @@ class ReocrKeepsBoxesTest(unittest.TestCase):
         self.assertFalse(doc.boxes[0].enabled)
 
 
+class DesktopFallbackTest(unittest.TestCase):
+    """桌面壳启动失败时不许留下「没窗口却占着端口」的孤儿进程。"""
+
+    def test_window_failure_stops_server_and_opens_browser(self):
+        import importlib
+        import sys as _sys
+
+        root = str(ROOT)
+        if root not in _sys.path:
+            _sys.path.insert(0, root)
+        desk = importlib.import_module("desktop")
+
+        class FakeServer:
+            should_exit = False
+
+        srv = FakeServer()
+        calls = {}
+
+        def fake_open(port, reuse, state):
+            # 模拟「服务已经起了，但窗口建到一半崩了」——正是 2026-12-05 那次的情况
+            state["server"] = srv
+            state["thread"] = None
+            raise RuntimeError("Main window failed to start")
+
+        real = (desk.open_window, desk.webview2_version, desk.msgbox, desk.run_in_browser, desk.log)
+        old_argv = _sys.argv
+        desk.open_window = fake_open
+        desk.webview2_version = lambda: "158.0.0.0"
+        desk.msgbox = lambda *a, **k: 1
+        desk.run_in_browser = lambda reason: calls.setdefault("browser", reason)
+        desk.log = lambda *a, **k: None          # 别把预期中的 traceback 打到测试输出里
+        _sys.argv = ["desktop.py", "--port", "7876"]
+        try:
+            code = desk.main()
+        finally:
+            desk.open_window, desk.webview2_version, desk.msgbox, desk.run_in_browser, desk.log = real
+            _sys.argv = old_argv
+
+        self.assertEqual(code, 0, "失败时也要返回 0——已经降级到浏览器，不算启动失败")
+        self.assertTrue(srv.should_exit, "自己起的服务必须被关掉，否则进程退不出去")
+        self.assertIn("browser", calls, "必须真的打开浏览器，不能只弹个死路对话框")
+
+    def test_preload_winforms_is_available(self):
+        import importlib
+        import sys as _sys
+
+        root = str(ROOT)
+        if root not in _sys.path:
+            _sys.path.insert(0, root)
+        desk = importlib.import_module("desktop")
+        self.assertTrue(desk.preload_winforms(), "WinForms 后端应能提前导入（这台机器已装 WebView2/pywebview）")
+
+
 class SingleBoxTranslateTest(unittest.TestCase):
     """单框重翻译：只送一个条目、带上邻框上下文、只认 id=1 的返回。"""
 

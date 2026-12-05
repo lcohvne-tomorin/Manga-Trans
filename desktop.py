@@ -359,6 +359,28 @@ def run_in_browser(reason: str) -> None:
 
 # ------------------------------------------------------------------ 主流程
 
+def preload_winforms(attempts: int = 3) -> bool:
+    """在起服务之前，先把 pywebview 的 WinForms 后端导入好。
+
+    pywebview 的 WinForms 后端在 **import 时**就做 `clr.AddReference('System.Windows.Forms')`。
+    这一步偶尔会失败（data/desktop.log 里那种「未能加载文件或程序集 System.Windows.Forms…
+    系统找不到指定的文件」，实测同一台机器三次启动失败两次），而失败点落在
+    `webview.start()` 里，窗口建到一半崩掉、服务线程却已经跑起来——进程退不出、端口被占，
+    就成了「没有窗口的孤儿」。
+    提前导入 + 失败重试，把这种抖动挡在「服务都还没起」的阶段：重试都失败就走浏览器模式。
+    """
+    for i in range(attempts):
+        try:
+            import webview.platforms.winforms  # noqa: F401
+            if i:
+                log(f"WinForms 后端第 {i + 1} 次导入成功")
+            return True
+        except Exception:
+            log(f"WinForms 后端导入失败（第 {i + 1}/{attempts} 次）\n" + traceback.format_exc())
+            time.sleep(0.6)
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Manga-Trans 桌面启动器")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -380,6 +402,14 @@ def main() -> int:
         msgbox("没装桌面组件 pywebview，改用浏览器打开。\n\n想用桌面窗口，先跑一次 setup.bat。",
                "缺少桌面组件", MB_OK | MB_ICONWARNING)
         run_in_browser("pywebview 不可用")
+        return 0
+
+    # 1.5) 先把 WinForms 后端装好（必须在起服务之前，见函数注释）
+    if not preload_winforms():
+        msgbox("桌面窗口组件（.NET WinForms）这次没能加载，已改用浏览器打开。\n\n"
+               "重开一次通常就正常；反复出现就把 data/desktop.log 发我。",
+               "窗口组件加载失败", MB_OK | MB_ICONWARNING)
+        run_in_browser("WinForms 后端加载失败")
         return 0
 
     ver = webview2_version()
@@ -421,10 +451,23 @@ def main() -> int:
         open_window(port, reuse, state)
     except Exception:
         log("窗口启动失败\n" + traceback.format_exc())
-        msgbox("窗口没能打开，详情见 data/desktop.log\n\n先用浏览器打开。", "Manga-Trans", MB_OK | MB_ICONERROR)
-        if state["server"] is None:
+        # 这里必须收干净：以前窗口失败时服务线程还在跑，进程退不出去（非 daemon 线程），
+        # 结果留下一个「没有窗口、却占着 7863 端口」的 pythonw，下次启动还会连到它。
+        server, thread = state.get("server"), state.get("thread")
+        if server is not None:
+            server.should_exit = True
+            if thread is not None:
+                thread.join(6)
+        msgbox("窗口没能打开，改用浏览器打开。详情见 data/desktop.log",
+               "Manga-Trans", MB_OK | MB_ICONWARNING)
+        if reuse:
+            # 复用的那个服务是别的进程在跑，直接把浏览器指过去，不用再起一个
+            import webbrowser
+
+            webbrowser.open(f"http://127.0.0.1:{port}/")
+        else:
             run_in_browser("窗口启动失败")
-        return 1
+        return 0
 
     # 4) 收尾：让 uvicorn 自己退出，别硬杀进程
     server, thread = state["server"], state["thread"]
