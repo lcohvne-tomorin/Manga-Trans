@@ -5,7 +5,7 @@
 
 ## 版本号规则
 
-**当前版本：v1.12.0**（唯一真值是 `manga_trans/__init__.py` 的 `__version__`，界面顶栏与 `/api/health` 都读它）。
+**当前版本：v1.12.1**（唯一真值是 `manga_trans/__init__.py` 的 `__version__`，界面顶栏与 `/api/health` 都读它）。
 
 | 变更类型 | 递增方式 | 示例 |
 |---|---|---|
@@ -27,6 +27,27 @@
 ## [Unreleased]
 
 （暂无）
+
+---
+
+## [1.12.1] - 2026-12-05
+
+素材放在**网络盘 / 共享目录**时，打开目录后每一页都报 500 `Internal Server Error`，图片也打不开。
+
+### Fixed
+
+- **原子写的临时文件名不再以点开头**：原来用 `.{文件名}.tmp`，页面叫 `_P01.jpg` 时临时名就成了
+  `._P01.json.tmp`。部分 SMB 服务端（macOS 共享出来的盘、Synology 等）把 `._*` 当作 AppleDouble
+  元数据文件直接拒收，`open()` 抛 `FileNotFoundError: 系统找不到指定的文件`，被 FastAPI 兜成 500。
+  因为失败点在「识别完存盘」这一步，症状是**图片接口本身正常、但每页都打不开**，很容易误判成
+  读图或检测有问题（本地盘 + `page001.jpg` 这类文件名不会触发，所以开发时没暴露）。
+  现在改成 `{文件名}.{8位随机}.tmp`，同目录 `os.replace` 仍是原子替换。
+- `fsync` 失败不再让整次保存崩掉：网络盘 / 部分 SMB 实现不支持 fsync，改为 flush 后尽力同步，
+  写不进去才报错。
+
+### Added
+
+- 单测 +1（100 → 101）：`test_atomic_write_text_avoids_appledouble_name` 专门盯这个命名回归。
 
 ---
 

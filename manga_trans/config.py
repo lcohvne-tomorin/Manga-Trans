@@ -9,6 +9,7 @@ import copy
 import json
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -95,14 +96,25 @@ def atomic_write_text(path: Path, text: str) -> None:
 
     直接 write_text 时进程被杀（关窗、断电、任务中断）会留下截断的 JSON，
     读侧只能当坏文件丢掉——那份页面数据里的译文就白翻了。
+
+    临时文件名**不能以点开头**：以前用 `.{name}.tmp`，页面叫 `_P01.jpg` 时就变成
+    `._P01.json.tmp`。不少 SMB 服务端（Synology 之类，以及 macOS 共享出来的盘）把
+    `._*` 当作 AppleDouble 元数据文件，直接拒绝创建，报 "系统找不到指定的文件"。
+    症状是打开素材目录后每一页都 500，但图片接口本身正常。改成
+    `{name}.{随机}.tmp` 就绕开了，同目录仍是原子 replace。
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
             f.flush()
-            os.fsync(f.fileno())
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                # 网络盘 / 某些 SMB 实现不支持 fsync，退化成仅 flush。
+                # 断电时丢最后这一笔，但不会因此让整次保存直接失败。
+                pass
         os.replace(tmp, path)
     finally:
         try:

@@ -99,7 +99,9 @@ class StoreTest(unittest.TestCase):
         store.save_page(self.src, _doc())
         p = store.page_json(self.src, "p1.jpg")
         self.assertFalse((p.parent / f".{p.name}.tmp").exists())
-        self.assertEqual(list(p.parent.glob("*.tmp")), [])
+        # 临时文件名不能以点开头：`._xxx.tmp` 在部分 SMB 服务端会被当成
+        # AppleDouble 元数据直接拒绝创建（见 config.atomic_write_text）。
+        self.assertEqual([q.name for q in p.parent.iterdir() if q.name.startswith(".")], [])
 
     def test_corrupted_json_is_quarantined_not_deleted(self):
         p = store.page_json(self.src, "p1.jpg")
@@ -479,6 +481,16 @@ class ConfigTest(unittest.TestCase):
             cfg_mod.atomic_write_text(p, "hello")
             self.assertEqual(p.read_text("utf-8"), "hello")
             self.assertFalse((p.parent / ".a.txt.tmp").exists())
+            # 不许留任何临时文件，且临时名里不能出现 "._" 前缀
+            self.assertEqual(list(p.parent.glob("*.tmp")), [])
+
+    def test_atomic_write_text_avoids_appledouble_name(self):
+        """页面叫 `_P01.jpg` 时临时名曾经是 `._P01.json.tmp`，SMB 会拒收。"""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "pages" / "_P01.json"
+            cfg_mod.atomic_write_text(p, "{}")
+            self.assertEqual(p.read_text("utf-8"), "{}")
+            self.assertEqual([q.name for q in p.parent.iterdir()], ["_P01.json"])
 
     def test_unprotect_rejects_garbage(self):
         self.assertIsNone(cfg_mod._unprotect_key("not-a-blob"))
