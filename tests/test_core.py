@@ -2182,5 +2182,136 @@ class MemoryOutputBufferTest(unittest.TestCase):
                 self.assertGreater(cur.version, snap1.version)
 
 
+class TestPageContextMenuAndPartialRun(unittest.TestCase):
+    """左侧页面列表右键菜单（从本页开始识别 / 识别文字 / 翻译）与子集运行回归测试。"""
+
+    def test_sidebar_context_menu_markup_and_wiring(self):
+        html = (ROOT / "manga_trans" / "web" / "static" / "index.html").read_text(encoding="utf-8")
+        css = (ROOT / "manga_trans" / "web" / "static" / "style.css").read_text(encoding="utf-8")
+        js = (ROOT / "manga_trans" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+
+        self.assertIn('id="pageContextMenu"', html)
+        for action, label in (
+            ('data-ctx-action="detect"', "从本页开始识别"),
+            ('data-ctx-action="ocr"', "从本页开始识别文字"),
+            ('data-ctx-action="translate"', "从本页开始翻译"),
+        ):
+            self.assertIn(action, html)
+            self.assertIn(label, html)
+
+        self.assertIn(".context-menu", css)
+        self.assertIn(".pageitem.ctx-open", css)
+
+        for sym in (
+            "openPageContextMenu",
+            "closePageContextMenu",
+            "runFromPage",
+            "S.pages.slice(idx)",
+        ):
+            self.assertIn(sym, js)
+        self.assertIn('div.addEventListener("contextmenu"', js)
+
+    def test_run_job_partial_pages_from_clicked_page(self):
+        from PIL import Image
+
+        from manga_trans import pipeline as pl
+        from manga_trans.web import app as web
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "book"
+            src.mkdir()
+            for n in ("01.jpg", "02.jpg", "03.jpg"):
+                Image.new("RGB", (60, 60), "white").save(src / n)
+
+            doc1 = PageDoc(
+                page="01.jpg", width=60, height=60, lang="ja",
+                boxes=[TextBox(id=1, polygon=[[5, 5], [30, 5], [30, 30], [5, 30]],
+                               src_text="いち", tgt_text="第一页已译", enabled=True, status="translated")],
+            )
+            doc2 = PageDoc(
+                page="02.jpg", width=60, height=60, lang="ja",
+                boxes=[TextBox(id=1, polygon=[[5, 5], [30, 5], [30, 30], [5, 30]],
+                               src_text="に", tgt_text="", enabled=True, status="ocr")],
+            )
+            doc3 = PageDoc(
+                page="03.jpg", width=60, height=60, lang="ja",
+                boxes=[TextBox(id=1, polygon=[[5, 5], [30, 5], [30, 30], [5, 30]],
+                               src_text="さん", tgt_text="", enabled=True, status="ocr")],
+            )
+            for d in (doc1, doc2, doc3):
+                store.save_page(src, d)
+
+            real_detect = pl.detect_only
+            real_ocr = pl.ocr_and_save
+            real_translate = pl.translate_docs
+            real_load_cfg = web.cfg_mod.load_config
+            old_workers = os.environ.get("MT_DETECT_WORKERS")
+            os.environ["MT_DETECT_WORKERS"] = "1"
+
+            detect_calls = []
+            ocr_calls = []
+            tr_calls = []
+
+            def fake_detect(src_dir, name, cfg, force_detect=False):
+                detect_calls.append((name, force_detect))
+                d = store.load_page(src_dir, name)
+                img = np.zeros((60, 60, 3), dtype=np.uint8) if force_detect else None
+                return d, img
+
+            def fake_ocr(src_dir, doc, img, cfg, keep_existing_text=False):
+                ocr_calls.append((doc.page, keep_existing_text))
+                return doc
+
+            def fake_translate(src_dir, docs, cfg, should_stop=None):
+                tr_calls.append([d.page for d in docs])
+                return docs, [], []
+
+            pl.detect_only = fake_detect
+            pl.ocr_and_save = fake_ocr
+            pl.translate_docs = fake_translate
+            web.cfg_mod.load_config = lambda: json.loads(json.dumps(cfg_mod.DEFAULTS))
+
+            try:
+                # 1) 从本页开始识别（force=True）
+                web.JOB.update(running=True, cancelled=False, stage="", done=0, total=0,
+                               message="", error="", log=[], warnings=[], failed=0)
+                web._STOP.clear()
+                web._run_job(web.RunReq(dir=str(src), pages=["02.jpg", "03.jpg"], mode="ocr", force=True))
+                self.assertEqual(detect_calls, [("02.jpg", True), ("03.jpg", True)])
+                self.assertEqual(ocr_calls, [("02.jpg", False), ("03.jpg", False)])
+
+                # 2) 从本页开始识别文字（force=False，保留框与旧译文）
+                detect_calls.clear()
+                ocr_calls.clear()
+                web.JOB.update(running=True, cancelled=False, stage="", done=0, total=0,
+                               message="", error="", log=[], warnings=[], failed=0)
+                web._STOP.clear()
+                web._run_job(web.RunReq(dir=str(src), pages=["02.jpg", "03.jpg"], mode="ocr", force=False))
+                self.assertEqual(detect_calls, [("02.jpg", False), ("03.jpg", False)])
+                self.assertEqual(ocr_calls, [("02.jpg", True), ("03.jpg", True)])
+
+                # 3) 从本页开始翻译（mode="translate"）
+                web.JOB.update(running=True, cancelled=False, stage="", done=0, total=0,
+                               message="", error="", log=[], warnings=[], failed=0)
+                web._STOP.clear()
+                web._run_job(web.RunReq(dir=str(src), pages=["02.jpg", "03.jpg"], mode="translate", force=False))
+                self.assertEqual(tr_calls, [["02.jpg", "03.jpg"]])
+
+                # 第一页完全不被触碰
+                p1 = store.load_page(src, "01.jpg")
+                self.assertIsNotNone(p1)
+                self.assertEqual(p1.boxes[0].tgt_text, "第一页已译")
+            finally:
+                pl.detect_only = real_detect
+                pl.ocr_and_save = real_ocr
+                pl.translate_docs = real_translate
+                web.cfg_mod.load_config = real_load_cfg
+                web._STOP.clear()
+                if old_workers is None:
+                    os.environ.pop("MT_DETECT_WORKERS", None)
+                else:
+                    os.environ["MT_DETECT_WORKERS"] = old_workers
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

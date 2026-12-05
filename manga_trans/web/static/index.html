@@ -797,6 +797,24 @@
   </div>
 </div>
 
+<!-- 左侧页面列表右键菜单 -->
+<div class="popover-menu context-menu" id="pageContextMenu" role="menu" hidden>
+  <div class="context-menu-head" id="pageCtxHead"></div>
+  <div class="menu-sep"></div>
+  <button class="menu-item" type="button" role="menuitem" data-ctx-action="detect">
+    <span>从本页开始识别</span>
+    <small>重新检测气泡框并识别文字（覆盖这些页已有译文）</small>
+  </button>
+  <button class="menu-item" type="button" role="menuitem" data-ctx-action="ocr">
+    <span>从本页开始识别文字</span>
+    <small>保留已有气泡框与译文，只按框重跑 OCR</small>
+  </button>
+  <button class="menu-item" type="button" role="menuitem" data-ctx-action="translate">
+    <span>从本页开始翻译</span>
+    <small>按现有原文从本页到末尾批量调用 API 翻译</small>
+  </button>
+</div>
+
 <!-- 浮动 Toast 通知 -->
 <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 

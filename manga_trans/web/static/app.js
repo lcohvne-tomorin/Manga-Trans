@@ -329,7 +329,56 @@ function filteredPages() {
   });
 }
 
+let ctxPageName = null;
+
+function closePageContextMenu() {
+  const menu = $("pageContextMenu");
+  if (menu) menu.hidden = true;
+  ctxPageName = null;
+  const list = $("pagelist");
+  if (list) {
+    list.querySelectorAll(".pageitem.ctx-open").forEach((el) => el.classList.remove("ctx-open"));
+  }
+}
+
+function openPageContextMenu(e, pageName) {
+  e.preventDefault();
+  e.stopPropagation();
+  const menu = $("pageContextMenu");
+  if (!menu) return;
+  $("recentMenu").hidden = true;
+  $("runMenu").hidden = true;
+  closePageContextMenu();
+
+  // 一律基于完整 S.pages 切片，避免在搜索或筛选状态下漏掉后面的页面
+  const idx = S.pages.findIndex((p) => p.name === pageName);
+  if (idx < 0) return;
+
+  const count = S.pages.length - idx;
+  const head = $("pageCtxHead");
+  if (head) {
+    const label = `从第 ${idx + 1} 页（${pageName}）起 · 共 ${count} 页`;
+    head.textContent = label;
+    head.title = label;
+  }
+
+  ctxPageName = pageName;
+  const list = $("pagelist");
+  if (list) {
+    const item = Array.from(list.querySelectorAll(".pageitem")).find((el) => el.dataset.name === pageName);
+    if (item) item.classList.add("ctx-open");
+  }
+
+  menu.hidden = false;
+  const rect = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(e.clientX, window.innerWidth - rect.width - 8));
+  const top = Math.max(8, Math.min(e.clientY, window.innerHeight - rect.height - 8));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
 function renderPageList() {
+  closePageContextMenu();
   updateSidebarSummary();
   const list = $("pagelist");
   list.innerHTML = "";
@@ -359,6 +408,7 @@ function renderPageList() {
         <span>${escapeHtml(metaRight)}</span>
       </div>`;
     div.onclick = () => loadPage(p.name);
+    div.addEventListener("contextmenu", (e) => openPageContextMenu(e, p.name));
     list.appendChild(div);
   });
   updatePager();
@@ -1395,6 +1445,69 @@ async function runBatch(mode) {
   }
 }
 
+async function runFromPage(pageName, action) {
+  if (!S.dir || !pageName) return;
+  if (S.jobRunning) {
+    toast("已有批量任务在运行中，请等待完成或先取消", "error");
+    return;
+  }
+  const idx = S.pages.findIndex((p) => p.name === pageName);
+  if (idx < 0) return;
+
+  const pages = S.pages.slice(idx).map((p) => p.name);
+  const rangeDesc = `第 ${idx + 1} 页（${pageName}）到最后一页，共 ${pages.length} 页`;
+  const skippedHint = idx > 0 ? `前面 ${idx} 页保持不变。` : "";
+
+  if (!(await commitBeforeLeave())) return;
+
+  let mode = "ocr";
+  let force = false;
+
+  if (action === "detect") {
+    force = true;
+    const ok = await uiConfirm({
+      title: "从本页开始识别？",
+      message: `将对 ${rangeDesc} 重新检测气泡框并识别文字，这会清空这些页已有的译文与手工微调。${skippedHint}确定继续吗？`,
+      confirmText: "开始识别",
+      danger: true,
+    });
+    if (!ok) return;
+  } else if (action === "ocr") {
+    force = false;
+  } else if (action === "translate") {
+    mode = "translate";
+    force = false;
+    let model = "";
+    try {
+      const c = S.cfg || (S.cfg = await api("/api/config"));
+      model = (c && c.api && c.api.model) || "";
+    } catch (e) {
+      /* 取不到就退回通用说法 */
+    }
+    const ok = await uiConfirm({
+      title: "从本页开始翻译？",
+      message: `将按现有原文对 ${rangeDesc} 批量翻译，调用 ${model || "当前配置的翻译接口"}（可能产生费用）。${skippedHint}确定继续吗？`,
+      confirmText: "开始翻译",
+    });
+    if (!ok) return;
+  } else {
+    return;
+  }
+
+  try {
+    await api("/api/run", { dir: S.dir, pages, mode, force });
+    const keep = S.cur;
+    waitJob(() => {
+      openDir(S.dir, keep);
+      if (action === "ocr") {
+        toast(`已从第 ${idx + 1} 页起重跑文字识别（共 ${pages.length} 页，原有气泡框和位置没动）`, "info");
+      }
+    });
+  } catch (e) {
+    toast(String(e.message), "error");
+  }
+}
+
 async function applyDirectionAll(dir) {
   if (!S.doc) return;
   let n = 0;
@@ -2400,10 +2513,29 @@ function bind() {
     };
   });
 
+  const pageCtxMenu = $("pageContextMenu");
+  if (pageCtxMenu) {
+    pageCtxMenu.querySelectorAll("[data-ctx-action]").forEach((btn) => {
+      btn.onclick = () => {
+        const target = ctxPageName;
+        closePageContextMenu();
+        if (target) runFromPage(target, btn.dataset.ctxAction);
+      };
+    });
+  }
+
   document.addEventListener("click", (e) => {
     if (!e.target.closest(".pathbox")) $("recentMenu").hidden = true;
     if (!e.target.closest(".split-btn")) $("runMenu").hidden = true;
+    if (!e.target.closest("#pageContextMenu")) closePageContextMenu();
   });
+
+  document.addEventListener("contextmenu", (e) => {
+    if (!e.target.closest("#pagelist .pageitem")) closePageContextMenu();
+  });
+
+  $("pagelist").addEventListener("scroll", closePageContextMenu, { passive: true });
+  window.addEventListener("resize", closePageContextMenu);
 
   $("btnRunAll").onclick = async () => {
     if (!S.dir) {
@@ -2905,6 +3037,7 @@ function bind() {
       setAddMode(false);
       $("recentMenu").hidden = true;
       $("runMenu").hidden = true;
+      closePageContextMenu();
       if (!$("browseModal").hidden) closeModal($("browseModal"));
       if (!$("settingsModal").hidden) closeModal($("settingsModal"));
       if (!$("logModal").hidden) closeModal($("logModal"));
@@ -3018,7 +3151,10 @@ function bind() {
   });
 
   // 按住空格的时候切走窗口，keyup 收不到，预览会一直卡在另一张图上
-  window.addEventListener("blur", () => { if (S.peeking) endPeek(); });
+  window.addEventListener("blur", () => {
+    if (S.peeking) endPeek();
+    closePageContextMenu();
+  });
 
   setupAddBox();
   setupViewportInteractions();

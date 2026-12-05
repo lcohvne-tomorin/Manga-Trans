@@ -612,6 +612,24 @@ kbd {
   margin: 4px 6px;
 }
 
+.context-menu {
+  position: fixed;
+  top: 0;
+  left: 0;
+  min-width: 248px;
+  max-width: 320px;
+  z-index: 90;
+}
+
+.context-menu-head {
+  padding: 5px 10px 4px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* ---------- 3-Pane Layout ---------- */
 .layout {
   flex: 1;
@@ -763,6 +781,11 @@ kbd {
 .pageitem.active {
   background: var(--accent-soft);
   border-color: var(--accent-border);
+}
+
+.pageitem.ctx-open {
+  border-color: var(--accent);
+  background: var(--bg-hover);
 }
 
 .pageitem-top {
