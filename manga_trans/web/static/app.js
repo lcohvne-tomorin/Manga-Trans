@@ -2914,19 +2914,23 @@ function bind() {
     }
 
     const k = e.key.toLowerCase();
+    // N：进补框；已经在补框里就切「矩形 ↔ 钢笔」。工具选择记在 localStorage（mt.addShape），
+    // 所以每次进来都直接沿用上次那个，不用重新挑；退出补框统一用 Esc。
     if (k === "n") {
       e.preventDefault();
-      setAddMode(!S.addMode);
-      toast(S.addMode
-        ? (S.addShape === "pen"
+      if (e.repeat) return;             // 按住不放会来回切工具
+      if (!S.doc) { toast("先打开一页再补框", "error"); return; }
+      if (!S.addMode) {
+        setAddMode(true);               // 不传 shape：沿用上一次的补框工具
+        toast(S.addShape === "pen"
           ? "已进入钢笔补框：逐点点出轮廓，点回起点 / 双击 / 回车闭合（Esc 退出）"
-          : "已进入补框模式：在图上拖出矩形（Esc 退出）")
-        : "已退出补框模式");
-    } else if (k === "p" || k === "l") {
-      e.preventDefault();
-      const quit = S.addMode && S.addShape === "pen";
-      setAddMode(!quit, "pen");
-      toast(quit ? "已退出补框模式" : "已进入钢笔补框：逐点点出轮廓，点回起点 / 双击 / 回车闭合（Esc 退出）");
+          : "已进入补框模式：在图上拖出矩形（Esc 退出）");
+      } else {
+        setAddShape(S.addShape === "pen" ? "rect" : "pen");
+        toast(S.addShape === "pen"
+          ? "已切到钢笔补框：逐点点出轮廓，点回起点 / 双击 / 回车闭合（再按 N 切回矩形）"
+          : "已切到矩形补框：在图上拖出矩形（再按 N 切回钢笔）");
+      }
     } else if (k === "e") {
       if (!S.doc || S.sel == null) return;
       e.preventDefault();

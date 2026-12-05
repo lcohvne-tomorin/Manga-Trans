@@ -194,10 +194,10 @@
 
       <!-- 补框方式选择器：只在补框模式出现，占住工具栏这一段的空位，
            不再浮在画布上——画布可缩放滚动，浮层会跑到侧栏底下 -->
-      <div class="toolbar-group add-tools" id="addBoxBanner" hidden title="补框方式：矩形直接拖框，钢笔逐点描轮廓">
+      <div class="toolbar-group add-tools" id="addBoxBanner" hidden title="补框方式：矩形直接拖框，钢笔逐点描轮廓（N 键在两者间切换）">
         <div class="seg seg-sm" id="addShapeSeg" role="group" aria-label="补框方式">
-          <button type="button" class="segbtn" data-shape="rect" title="按住左键拖出一个矩形">矩形</button>
-          <button type="button" class="segbtn" data-shape="pen" title="逐点点击描轮廓：点回起点、双击或回车闭合，Backspace 撤销上一点">钢笔</button>
+          <button type="button" class="segbtn" data-shape="rect" title="按住左键拖出一个矩形（N 键进来时默认沿用上次选的方式）">矩形</button>
+          <button type="button" class="segbtn" data-shape="pen" title="逐点点击描轮廓：点回起点、双击或回车闭合，Backspace 撤销上一点（N 键可切到矩形）">钢笔</button>
         </div>
         <button type="button" class="btn icon-only sm ghost" id="btnCancelAdd" title="退出补框 (Esc)">
           <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
@@ -221,7 +221,7 @@
       </div>
 
       <div class="toolbar-group">
-        <button class="btn sm" id="btnAddBox" type="button" title="补上漏检文字：矩形拖框，或切到钢笔逐点描轮廓（快捷键 N / P）">
+        <button class="btn sm" id="btnAddBox" type="button" title="补上漏检文字：矩形拖框，或切到钢笔逐点描轮廓（快捷键 N 进入 / 再按一次切换矩形与钢笔）">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
           </svg>
@@ -682,7 +682,7 @@
         </p>
         <p class="hint-inline">
           调不动的三类：描边缺口超过约 12px、爆炸型/云朵型气泡（圆度只有 0.15）、框内线条比文字还多。
-          这些用「补框」直接圈更快（`N` 矩形 / `P` 钢笔）。
+          这些用「补框」直接圈更快（按 `N` 进入，再按一次在矩形 / 钢笔之间切换）。
         </p>
 
         <label class="chk-row mt-12">
@@ -732,8 +732,7 @@
     </div>
     <div class="shortcuts-body">
       <div class="shortcut-grid">
-        <div class="sc-item"><kbd>N</kbd><span>开启 / 退出补框模式</span></div>
-        <div class="sc-item"><kbd>P</kbd><span>用钢笔补框（逐点描文字轮廓）</span></div>
+        <div class="sc-item"><kbd>N</kbd><span>开启补框（沿用上次用的矩形 / 钢笔）；已在补框时再按一次，在两种工具间切换</span></div>
         <div class="sc-item"><kbd>Backspace</kbd> / <kbd>Enter</kbd><span>钢笔：撤销上一点 / 闭合</span></div>
         <div class="sc-item"><kbd>左键拖拽</kbd><span>在空白处框选多个文本框（批量删除/启用）</span></div>
         <div class="sc-item"><kbd>Ctrl</kbd> / <kbd>Shift</kbd> + 点击<span>增加或取消单个框</span></div>
