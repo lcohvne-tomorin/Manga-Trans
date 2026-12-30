@@ -21,8 +21,6 @@
 **每一页都会出现在输出目录里**：不需要翻译的页（没检测到文字、或译文全被排除）会把原图**逐字节复制**过去，
 不重新编码、画质零损失，这样整本不会缺页。
 
-想先空跑试试：打开 `samples/` 这个目录，里面是程序生成的测试页，识别不需要 Key。
-
 ---
 
 ## 模型放哪 / 拷到别的电脑
@@ -248,9 +246,7 @@ run.py            纯浏览器入口的启动逻辑（被 desktop.py --browser �
 start.bat         双击启动桌面窗口
 start-browser.bat 双击用浏览器打开（WebView2 缺失时的退路）
 AGENTS.md         项目规则：任务收尾、版本号递增与推送约定
-HANDOFF.md        面向 Agent 的交接说明：模块速查、架构不变量、验证命令、收尾规范
 CHANGELOG.md      变更记录与版本号规则（唯一真值是 __init__.py 的 __version__）
-KNOWN_ISSUES.md   已确认但未修复的问题，以及「已排除的疑似问题」
 README.md         本文件
 manga_trans/
 ├─ config.py      全局配置、环境变量合并与字体发现
@@ -263,11 +259,4 @@ manga_trans/
 ├─ store.py       页面 JSON / 黑名单 / 目录扫描
 ├─ winpicker.py   Windows 原生 COM 文件夹选择框
 └─ web/           FastAPI + 工作台前端（index.html / style.css / app.js）
-tools/
-├─ make_sample.py       生成合成测试页
-├─ make_hard_sample.py  生成密集线稿测试页（验证防误检）
-├─ export_models.py     把本机已缓存的 OCR 模型导出到 data/models
-└─ mock_openai.py       假的翻译接口，用于离线验证链路
-tests/
-└─ test_core.py         核心回归测试（标准库 unittest，不联网、不加载模型）
 ```

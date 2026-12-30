@@ -33,7 +33,7 @@
 
 ## [Unreleased]
 
-（暂无）
+- **仓库精简**：移除开发期文档（`HANDOFF.md`、`KNOWN_ISSUES.md`）、`tests/`、`tools/` 与 `samples/`，只保留可运行发行文件、核心代码与 `README.md` / `CHANGELOG.md` / `AGENTS.md`；同步清理文档中残留的本机盘符等环境信息。
 
 ---
 
