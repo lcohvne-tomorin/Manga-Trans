@@ -1,5 +1,14 @@
 # Manga-Trans
 
+![Python](https://img.shields.io/badge/Python-3.11%20~%203.13-3776AB?logo=python&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![OpenCV](https://img.shields.io/badge/OpenCV-5C3EE8?logo=opencv&logoColor=white)
+![OCR](https://img.shields.io/badge/OCR-manga--ocr%20%7C%20RapidOCR-4B8BBE)
+![WebView2](https://img.shields.io/badge/UI-pywebview%20%2B%20WebView2-0067B8?logo=microsoftedge&logoColor=white)
+![JavaScript](https://img.shields.io/badge/Frontend-Vanilla%20JS-F7DF1E?logo=javascript&logoColor=black)
+![License](https://img.shields.io/badge/License-AGPL--3.0%20%2F%20Commercial-2E7D32?logo=gnu&logoColor=white)
+
 漫画全自动翻译：**选一个装着图片的文件夹 → 自动识别日/英文字 → 翻成中文 → 擦掉原文 → 中文嵌字回气泡**。全程本地跑 OCR，只有翻译这一步走你配的 API。
 
 ---
