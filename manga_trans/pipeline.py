@@ -1,3 +1,8 @@
+# Copyright (c) 2026 lcohvne. All rights reserved.
+# This file is part of Manga-Trans.
+# Dual-licensed under the GNU AGPL-3.0 (see LICENSE) and a Commercial License.
+# For commercial licensing inquiries, contact: jamsonh@outlook.com
+
 """流水线编排：检测 → 识别 → 翻译 → 嵌字。
 
 每一阶段都把结果落盘到页面 JSON，因此任何一步都可以单独重跑。

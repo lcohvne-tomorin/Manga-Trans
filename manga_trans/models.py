@@ -1,3 +1,8 @@
+# Copyright (c) 2026 lcohvne. All rights reserved.
+# This file is part of Manga-Trans.
+# Dual-licensed under the GNU AGPL-3.0 (see LICENSE) and a Commercial License.
+# For commercial licensing inquiries, contact: jamsonh@outlook.com
+
 """页面数据契约。
 
 一个页面 = 一份 PageDoc，序列化成 JSON 存在

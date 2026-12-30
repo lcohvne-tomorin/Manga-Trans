@@ -1,3 +1,8 @@
+# Copyright (c) 2026 lcohvne. All rights reserved.
+# This file is part of Manga-Trans.
+# Dual-licensed under the GNU AGPL-3.0 (see LICENSE) and a Commercial License.
+# For commercial licensing inquiries, contact: jamsonh@outlook.com
+
 """浏览器模式入口：起服务并自动打开默认浏览器。
 
 默认启动方式已经换成 desktop.py（内置 WebView2 窗口）；

@@ -1,3 +1,8 @@
+# Copyright (c) 2026 lcohvne. All rights reserved.
+# This file is part of Manga-Trans.
+# Dual-licensed under the GNU AGPL-3.0 (see LICENSE) and a Commercial License.
+# For commercial licensing inquiries, contact: jamsonh@outlook.com
+
 """翻译：OpenAI 兼容接口，整话批处理 + 术语表。
 
 两个关键设计：

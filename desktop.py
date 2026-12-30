@@ -1,3 +1,8 @@
+# Copyright (c) 2026 lcohvne. All rights reserved.
+# This file is part of Manga-Trans.
+# Dual-licensed under the GNU AGPL-3.0 (see LICENSE) and a Commercial License.
+# For commercial licensing inquiries, contact: jamsonh@outlook.com
+
 """桌面入口：把 Web 界面装进内置的 WebView2 窗口，不再打开浏览器标签页。
 
 双击 start.bat 执行的就是这个。想退回浏览器模式：`python desktop.py --browser`

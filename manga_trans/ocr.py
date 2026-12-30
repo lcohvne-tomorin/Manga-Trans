@@ -1,3 +1,8 @@
+# Copyright (c) 2026 lcohvne. All rights reserved.
+# This file is part of Manga-Trans.
+# Dual-licensed under the GNU AGPL-3.0 (see LICENSE) and a Commercial License.
+# For commercial licensing inquiries, contact: jamsonh@outlook.com
+
 """OCR：日文走 manga-ocr，英文走 RapidOCR，全部本地推理。
 
 manga-ocr 的两个坑，这里都做了兜底：
